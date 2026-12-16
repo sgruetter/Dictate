@@ -1,0 +1,205 @@
+import DictateCore
+import Foundation
+@preconcurrency import WhisperKit
+
+public actor WhisperKitEngine {
+    private static let completionMarkerName = ".dictate-complete"
+
+    private let layout: ModelStorageLayout
+    private var loadedModelID: String?
+    private var whisperKit: WhisperKit?
+    private var loadGeneration: UInt64 = 0
+
+    public init(layout: ModelStorageLayout = ModelStorageLayout()) {
+        self.layout = layout
+    }
+
+    public func status(for model: SpeechModelDescriptor) -> SpeechModelStatus {
+        guard let variant = model.whisperVariant else {
+            return .notDownloaded
+        }
+        if loadedModelID == model.id, whisperKit != nil {
+            return .loaded
+        }
+        return existingModelFolder(for: variant) != nil ? .downloaded : .notDownloaded
+    }
+
+    public func downloadModel(
+        _ model: SpeechModelDescriptor,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        guard let variant = model.whisperVariant, let expectedFolder = layout.whisperModelFolder(for: variant) else {
+            throw SpeechEngineError.downloadFailed("Unsupported Whisper model: \(model.id)")
+        }
+        try PrivateFileWriter.ensurePrivateDirectory(at: layout.rootDirectory)
+        try PrivateFileWriter.ensurePrivateDirectory(at: layout.whisperRootDirectory)
+
+        let existedCompleteBefore = existingModelFolder(for: variant) != nil
+
+        do {
+            let downloadedFolder = try await WhisperKit.download(
+                variant: variant,
+                downloadBase: layout.whisperRootDirectory,
+                progressCallback: { progress in
+                    onProgress(progress.fractionCompleted)
+                }
+            )
+            try Task.checkCancellation()
+            guard layout.isContainedModelDirectory(downloadedFolder) else {
+                throw SpeechEngineError.downloadFailed("Downloaded model path is outside Dictate models directory.")
+            }
+            let markerURL = downloadedFolder.appendingPathComponent(Self.completionMarkerName)
+            try PrivateFileWriter.writeAtomically(Data("ok\n".utf8), to: markerURL)
+            onProgress(1.0)
+        } catch {
+            if !existedCompleteBefore, layout.isContainedModelDirectory(expectedFolder) {
+                try? FileManager.default.removeItem(at: expectedFolder)
+            }
+            if Self.isCancellation(error) {
+                throw CancellationError()
+            }
+            throw SpeechEngineError.downloadFailed(error.localizedDescription)
+        }
+    }
+
+    public func deleteModel(_ model: SpeechModelDescriptor) async throws {
+        guard let variant = model.whisperVariant, let folder = layout.whisperModelFolder(for: variant) else {
+            return
+        }
+        if loadedModelID == model.id {
+            await unloadAllModels()
+        }
+        guard FileManager.default.fileExists(atPath: folder.path(percentEncoded: false)) else {
+            return
+        }
+        guard layout.isContainedModelDirectory(folder) else {
+            throw SpeechEngineError.deleteFailed("Refused to delete path outside the Dictate models directory.")
+        }
+        do {
+            try FileManager.default.removeItem(at: folder)
+        } catch {
+            throw SpeechEngineError.deleteFailed(error.localizedDescription)
+        }
+    }
+
+    public func loadModel(_ model: SpeechModelDescriptor) async throws {
+        guard let variant = model.whisperVariant else {
+            throw SpeechEngineError.loadFailed("Unsupported Whisper model: \(model.id)")
+        }
+        if loadedModelID == model.id, whisperKit != nil {
+            return
+        }
+        guard let folder = existingModelFolder(for: variant) else {
+            throw SpeechEngineError.modelNotDownloaded(model.displayName)
+        }
+        guard layout.isContainedModelDirectory(folder) else {
+            throw SpeechEngineError.loadFailed("Refused to load model outside the Dictate models directory.")
+        }
+
+        await unloadAllModels()
+        loadGeneration &+= 1
+        let generation = loadGeneration
+
+        do {
+            let config = WhisperKitConfig(
+                model: variant,
+                downloadBase: layout.whisperRootDirectory,
+                modelFolder: folder.path(percentEncoded: false),
+                verbose: false,
+                logLevel: .error,
+                prewarm: true,
+                load: true,
+                download: false
+            )
+            let pipe = try await WhisperKit(config)
+            if Task.isCancelled || loadGeneration != generation {
+                await pipe.unloadModels()
+                throw CancellationError()
+            }
+            whisperKit = pipe
+            loadedModelID = model.id
+        } catch {
+            if Self.isCancellation(error) {
+                throw CancellationError()
+            }
+            throw SpeechEngineError.loadFailed(error.localizedDescription)
+        }
+    }
+
+    public func unloadAllModels() async {
+        loadGeneration &+= 1
+        let previousPipe = whisperKit
+        whisperKit = nil
+        loadedModelID = nil
+        if let previousPipe {
+            await previousPipe.unloadModels()
+        }
+    }
+
+    public func transcribe(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?
+    ) async throws -> String {
+        if loadedModelID != model.id || whisperKit == nil {
+            try await loadModel(model)
+        }
+        guard loadedModelID == model.id, let pipe = whisperKit else {
+            throw SpeechEngineError.loadFailed("WhisperKit is not initialized.")
+        }
+
+        let options = DecodingOptions(
+            verbose: false,
+            task: .transcribe,
+            language: languageCode,
+            detectLanguage: languageCode == nil,
+            skipSpecialTokens: true,
+            withoutTimestamps: true
+        )
+
+        do {
+            let results = try await pipe.transcribe(audioArray: samples, decodeOptions: options)
+            return results.map(\.text).joined(separator: " ")
+        } catch {
+            if Self.isCancellation(error) {
+                throw CancellationError()
+            }
+            throw SpeechEngineError.transcriptionFailed(error.localizedDescription)
+        }
+    }
+
+    private func existingModelFolder(for variant: String) -> URL? {
+        guard let expected = layout.whisperModelFolder(for: variant) else {
+            return nil
+        }
+        guard layout.isContainedModelDirectory(expected), hasCompletedBundles(at: expected) else {
+            return nil
+        }
+        return expected
+    }
+
+    private func hasCompletedBundles(at folder: URL) -> Bool {
+        let markerPath = folder.appendingPathComponent(Self.completionMarkerName).path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: markerPath) else {
+            return false
+        }
+        let required = ["AudioEncoder.mlmodelc", "TextDecoder.mlmodelc", "MelSpectrogram.mlmodelc"]
+        for fileName in required {
+            let path = folder.appendingPathComponent(fileName).path(percentEncoded: false)
+            if !FileManager.default.fileExists(atPath: path) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isCancellation(_ error: any Error) -> Bool {
+        if Task.isCancelled || error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        return false
+    }
+}

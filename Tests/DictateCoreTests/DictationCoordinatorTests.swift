@@ -1,0 +1,932 @@
+import DictateCore
+import Foundation
+import Testing
+import os
+
+private final class InMemorySettingsStore: SettingsStoring, Sendable {
+    private let current: OSAllocatedUnfairLock<DictationSettings>
+
+    init(_ initial: DictationSettings = .default) {
+        self.current = OSAllocatedUnfairLock(initialState: initial)
+    }
+
+    func load() -> DictationSettings {
+        current.withLock { $0 }
+    }
+
+    func save(_ settings: DictationSettings) throws {
+        current.withLock { $0 = settings }
+    }
+}
+
+private final class InMemoryTranscriptStore: RecentTranscriptStoring, Sendable {
+    private struct State: Sendable {
+        var stored: [RecentTranscript]
+        var saveCount = 0
+        var clearCount = 0
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(_ initial: [RecentTranscript] = []) {
+        self.state = OSAllocatedUnfairLock(initialState: State(stored: initial))
+    }
+
+    func load() -> [RecentTranscript] {
+        state.withLock { $0.stored }
+    }
+
+    func save(_ transcripts: [RecentTranscript]) throws {
+        state.withLock { current in
+            current.stored = transcripts
+            current.saveCount += 1
+        }
+    }
+
+    func clear() throws {
+        state.withLock { current in
+            current.stored.removeAll()
+            current.clearCount += 1
+        }
+    }
+
+    var stored: [RecentTranscript] {
+        state.withLock { $0.stored }
+    }
+
+    var saveCount: Int {
+        state.withLock { $0.saveCount }
+    }
+
+    var clearCount: Int {
+        state.withLock { $0.clearCount }
+    }
+}
+
+private actor FakeAudioCapture: AudioCapturing {
+    var samplesToReturn: [Float] = Array(repeating: 0.25, count: 4_000)
+    var startCount = 0
+    var stopCount = 0
+    var cancelCount = 0
+    private var levelHandler: (@Sendable (Float) -> Void)?
+
+    func availableInputDevices() async -> [AudioInputDevice] {
+        [AudioInputDevice(uid: "default-mic", name: "Built-in Mic", isDefault: true)]
+    }
+
+    func startCapture(deviceUID: String?, onLevel: @escaping @Sendable (Float) -> Void) async throws {
+        _ = deviceUID
+        startCount += 1
+        levelHandler = onLevel
+    }
+
+    func emitLevel(_ level: Float) {
+        levelHandler?(level)
+    }
+
+    func stopCapture() async -> [Float] {
+        stopCount += 1
+        levelHandler = nil
+        return samplesToReturn
+    }
+
+    func cancelCapture() async {
+        cancelCount += 1
+        levelHandler = nil
+    }
+}
+
+private actor FakeSpeechEngine: SpeechTranscribing {
+    var statuses: [String: SpeechModelStatus] = [
+        SpeechModelCatalog.defaultModelID: .downloaded
+    ]
+    var transcriptToReturn = "Uh, hello swift pm."
+    var shouldFailNextTranscription = false
+    var shouldFailNextDownload = false
+    var downloadGate: CheckedContinuation<Void, Never>?
+    var pauseNextDownload = false
+    var downloadedModelIDs: [String] = []
+    var loadedModelIDs: Set<String> = []
+    var unloadCount = 0
+    var lastLanguageHint: String?
+
+    func status(for model: SpeechModelDescriptor) async -> SpeechModelStatus {
+        if loadedModelIDs.contains(model.id) {
+            return .loaded
+        }
+        return statuses[model.id] ?? .notDownloaded
+    }
+
+    func downloadModel(
+        _ model: SpeechModelDescriptor,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        downloadedModelIDs.append(model.id)
+        onProgress(0.5)
+        if pauseNextDownload {
+            pauseNextDownload = false
+            await withCheckedContinuation { continuation in
+                downloadGate = continuation
+            }
+        }
+        if shouldFailNextDownload {
+            shouldFailNextDownload = false
+            throw SpeechEngineError.downloadFailed("Network unavailable")
+        }
+        onProgress(1.0)
+        statuses[model.id] = .downloaded
+    }
+
+    func resumePausedDownload() {
+        downloadGate?.resume()
+        downloadGate = nil
+    }
+
+    func setPauseNextDownload(_ pause: Bool) {
+        pauseNextDownload = pause
+    }
+
+    func setFailNextDownload(_ fail: Bool) {
+        shouldFailNextDownload = fail
+    }
+
+    func deleteModel(_ model: SpeechModelDescriptor) async throws {
+        loadedModelIDs.remove(model.id)
+        statuses[model.id] = .notDownloaded
+    }
+
+    func loadModel(_ model: SpeechModelDescriptor) async throws {
+        guard (statuses[model.id] ?? .notDownloaded).isReadyLocally else {
+            throw SpeechEngineError.modelNotDownloaded(model.displayName)
+        }
+        loadedModelIDs.insert(model.id)
+    }
+
+    func unloadAllModels() async {
+        unloadCount += 1
+        loadedModelIDs.removeAll()
+    }
+
+    func transcribe(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?
+    ) async throws -> String {
+        _ = samples
+        _ = model
+        lastLanguageHint = languageCode
+        if shouldFailNextTranscription {
+            shouldFailNextTranscription = false
+            throw SpeechEngineError.transcriptionFailed("Simulated engine failure")
+        }
+        return transcriptToReturn
+    }
+
+    func setStatus(_ status: SpeechModelStatus, for modelID: String) {
+        statuses[modelID] = status
+    }
+
+    func setFailNext(_ fail: Bool) {
+        shouldFailNextTranscription = fail
+    }
+
+    func setTranscript(_ text: String) {
+        transcriptToReturn = text
+    }
+}
+
+private actor FakeTextInserter: TextInserting {
+    var outcome: TextInsertionOutcome = .pasted
+    var insertedTexts: [String] = []
+    var copiedTexts: [String] = []
+
+    func insert(text: String) async -> TextInsertionOutcome {
+        insertedTexts.append(text)
+        return outcome
+    }
+
+    func copyToClipboard(text: String) async {
+        copiedTexts.append(text)
+    }
+
+    func setOutcome(_ newOutcome: TextInsertionOutcome) {
+        outcome = newOutcome
+    }
+}
+
+private actor FakeShortcutMonitor: ShortcutListening {
+    var activeShortcut: ShortcutDescriptor?
+    var suspended = false
+
+    func start(
+        shortcut: ShortcutDescriptor,
+        onEvent: @escaping @Sendable (ShortcutInputEvent) -> Void
+    ) async {
+        _ = onEvent
+        activeShortcut = shortcut
+    }
+
+    func updateShortcut(_ shortcut: ShortcutDescriptor) async {
+        activeShortcut = shortcut
+    }
+
+    func setSuspended(_ suspended: Bool) async {
+        self.suspended = suspended
+    }
+
+    func stop() async {
+        activeShortcut = nil
+    }
+}
+
+private actor FakeSoundPlayer: SoundFeedbackPlaying {
+    var playedCues: [SoundCue] = []
+
+    func play(_ cue: SoundCue) async {
+        playedCues.append(cue)
+    }
+}
+
+private actor FakePermissions: PermissionChecking {
+    var snapshot = PermissionSnapshot(microphone: .granted, accessibilityGranted: true)
+    var microphoneRequestCount = 0
+    var accessibilityRequestCount = 0
+    var openMicrophoneSettingsCount = 0
+    var grantMicrophoneOnRequest = true
+
+    func currentPermissions() async -> PermissionSnapshot {
+        snapshot
+    }
+
+    func requestMicrophonePermission() async -> Bool {
+        microphoneRequestCount += 1
+        if grantMicrophoneOnRequest {
+            snapshot = PermissionSnapshot(
+                microphone: .granted,
+                accessibilityGranted: snapshot.accessibilityGranted
+            )
+            return true
+        }
+        snapshot = PermissionSnapshot(
+            microphone: .denied,
+            accessibilityGranted: snapshot.accessibilityGranted
+        )
+        return false
+    }
+
+    func requestAccessibilityPermission() async -> Bool {
+        accessibilityRequestCount += 1
+        return snapshot.accessibilityGranted
+    }
+
+    func openMicrophoneSettings() async {
+        openMicrophoneSettingsCount += 1
+    }
+
+    func openAccessibilitySettings() async {}
+
+    func setSnapshot(_ newSnapshot: PermissionSnapshot) {
+        snapshot = newSnapshot
+    }
+
+    func setGrantMicrophoneOnRequest(_ grant: Bool) {
+        grantMicrophoneOnRequest = grant
+    }
+}
+
+private actor FakeLaunchAtLogin: LaunchAtLoginManaging {
+    var enabled = false
+
+    func isEnabled() async -> Bool {
+        enabled
+    }
+
+    func setEnabled(_ enabled: Bool) async throws {
+        self.enabled = enabled
+    }
+}
+
+private actor FakeNotifier: UserNotifying {
+    var messages: [UserNotificationMessage] = []
+
+    func notify(_ message: UserNotificationMessage) async {
+        messages.append(message)
+    }
+}
+
+/// Deterministic test clock whose sleeps advance only when `advance(by:)` is called.
+private final class ManualClock: DictationClock, Sendable {
+    private struct Waiter: Sendable {
+        let id: UUID
+        let deadline: Duration
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private struct State: Sendable {
+        var now: Duration = .zero
+        var waiters: [Waiter] = []
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    var waiterCount: Int {
+        state.withLock { $0.waiters.count }
+    }
+
+    func now() -> Duration {
+        state.withLock { $0.now }
+    }
+
+    func sleep(for duration: Duration) async throws {
+        try Task.checkCancellation()
+        guard duration > .zero else {
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let shouldResumeImmediately: Bool = state.withLock { current in
+                    if Task.isCancelled {
+                        return true
+                    }
+                    current.waiters.append(
+                        Waiter(id: waiterID, deadline: current.now + duration, continuation: continuation)
+                    )
+                    return false
+                }
+                if shouldResumeImmediately {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, any Error>? = self.state.withLock { current in
+                guard let index = current.waiters.firstIndex(where: { $0.id == waiterID }) else {
+                    return nil
+                }
+                return current.waiters.remove(at: index).continuation
+            }
+            cancelled?.resume(throwing: CancellationError())
+        }
+    }
+
+    func advance(by delta: Duration) {
+        let ready: [CheckedContinuation<Void, any Error>] = state.withLock { current in
+            current.now += delta
+            var readyWaiters: [CheckedContinuation<Void, any Error>] = []
+            var remaining: [Waiter] = []
+            for waiter in current.waiters {
+                if waiter.deadline <= current.now {
+                    readyWaiters.append(waiter.continuation)
+                } else {
+                    remaining.append(waiter)
+                }
+            }
+            current.waiters = remaining
+            return readyWaiters
+        }
+        for continuation in ready {
+            continuation.resume()
+        }
+    }
+}
+
+@MainActor
+private struct CoordinatorFixture {
+    let coordinator: DictationCoordinator
+    let transcriptStore: InMemoryTranscriptStore
+    let audio: FakeAudioCapture
+    let speech: FakeSpeechEngine
+    let inserter: FakeTextInserter
+    let sounds: FakeSoundPlayer
+    let permissions: FakePermissions
+    let notifier: FakeNotifier
+    let clock: ManualClock
+
+    init(
+        settings: DictationSettings = .default,
+        initialStoredTranscripts: [RecentTranscript] = [],
+        timing: DictationTimingConfiguration = DictationTimingConfiguration(
+            stopTailDuration: .milliseconds(250),
+            silencePollInterval: .seconds(10),
+            speechActivityThreshold: 0.03,
+            minimumAudioSamples: 100,
+            noticeDuration: .seconds(4)
+        )
+    ) {
+        let store = InMemorySettingsStore(settings)
+        let transcriptStore = InMemoryTranscriptStore(initialStoredTranscripts)
+        let audio = FakeAudioCapture()
+        let speech = FakeSpeechEngine()
+        let inserter = FakeTextInserter()
+        let shortcuts = FakeShortcutMonitor()
+        let sounds = FakeSoundPlayer()
+        let permissions = FakePermissions()
+        let launchAtLogin = FakeLaunchAtLogin()
+        let notifier = FakeNotifier()
+        let clock = ManualClock()
+
+        let dependencies = DictationCoordinatorDependencies(
+            settingsStore: store,
+            transcriptStore: transcriptStore,
+            audioCapture: audio,
+            speechEngine: speech,
+            textInserter: inserter,
+            shortcutMonitor: shortcuts,
+            soundPlayer: sounds,
+            permissions: permissions,
+            launchAtLogin: launchAtLogin,
+            notifications: notifier,
+            clock: clock
+        )
+
+        self.transcriptStore = transcriptStore
+        self.audio = audio
+        self.speech = speech
+        self.inserter = inserter
+        self.sounds = sounds
+        self.permissions = permissions
+        self.notifier = notifier
+        self.clock = clock
+        self.coordinator = DictationCoordinator(dependencies: dependencies, timing: timing)
+    }
+
+    func waitUntil(
+        maxYields: Int = 200,
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        for _ in 0..<maxYields {
+            if condition() {
+                return true
+            }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        return condition()
+    }
+
+    /// Waits until at least `expectedWaiters` timers are registered on `clock`, then advances time.
+    func advanceClock(by delta: Duration, waitingForAtLeast expectedWaiters: Int = 1) async {
+        _ = await waitUntil { clock.waiterCount >= expectedWaiters }
+        clock.advance(by: delta)
+    }
+}
+
+@Suite("DictationCoordinator")
+@MainActor
+struct DictationCoordinatorTests {
+    @Test("Full hold-to-talk lifecycle respects stop-tail, cleans fillers, applies vocabulary, and inserts text")
+    func fullDictationLifecycle() async {
+        let settings = DictationSettings(
+            modelUnloadDelay: .never,
+            removeFillerWords: true,
+            vocabulary: [VocabularyEntry(spoken: "swift pm", replacement: "SwiftPM")]
+        )
+        let fixture = CoordinatorFixture(settings: settings)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.handleShortcutEvent(.shortcutDown(at: .milliseconds(0)))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.handleShortcutEvent(.shortcutUp(at: .milliseconds(500)))
+        #expect(fixture.coordinator.session.phase == .stopping)
+
+        // Stop-tail holds audio capture open until 250 ms elapses.
+        #expect(await fixture.waitUntil { fixture.clock.waiterCount >= 1 })
+        #expect(await fixture.audio.stopCount == 0)
+
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(await fixture.inserter.insertedTexts == ["Hello SwiftPM."])
+        #expect(fixture.coordinator.lastTranscript == "Hello SwiftPM.")
+    }
+
+    @Test("Cancel discards capture and never inserts text")
+    func cancelDiscardsWithoutInserting() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.handleShortcutEvent(.escapePressed)
+        #expect(fixture.coordinator.session.phase == .idle)
+
+        for _ in 0..<50 {
+            if await fixture.audio.cancelCount >= 1 {
+                break
+            }
+            await Task.yield()
+        }
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+        #expect(await fixture.audio.cancelCount >= 1)
+    }
+
+    @Test("Escape cancels during stopping phase and never inserts text")
+    func escapeCancelsDuringStopping() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        #expect(fixture.coordinator.session.phase == .stopping)
+
+        fixture.coordinator.handleShortcutEvent(.escapePressed)
+        #expect(fixture.coordinator.session.phase == .idle)
+
+        fixture.clock.advance(by: .milliseconds(250))
+        await Task.yield()
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+    }
+
+    @Test("Shutdown aborts an active stop-tail without pasting")
+    func shutdownAbortsStopTail() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        #expect(fixture.coordinator.session.phase == .stopping)
+
+        await fixture.coordinator.shutdown()
+        fixture.clock.advance(by: .milliseconds(250))
+        await Task.yield()
+        #expect(fixture.coordinator.session.phase == .idle)
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+    }
+
+    @Test("Blocked secure input shows notice and avoids error state")
+    func secureInputOutcomeShowsNotice() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setOutcome(.blockedBySecureInput)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(fixture.coordinator.transientNotice?.contains("Secure input") == true)
+    }
+
+    @Test("Retained retry audio expires automatically after retry retention timeout")
+    func retainedRetryAudioExpiresAfterTimeout() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.speech.setFailNext(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+
+        let errored = await fixture.waitUntil {
+            if case .error = fixture.coordinator.session.phase {
+                return true
+            }
+            return false
+        }
+        #expect(errored)
+        #expect(fixture.coordinator.canRetryLastFailure == true)
+
+        await fixture.advanceClock(by: .seconds(300))
+        #expect(await fixture.waitUntil { fixture.coordinator.canRetryLastFailure == false })
+    }
+
+    @Test("Failed transcription retains audio for retry and succeeds on retry")
+    func failedTranscriptionCanBeRetried() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.speech.setFailNext(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+
+        let errored = await fixture.waitUntil {
+            if case .error = fixture.coordinator.session.phase {
+                return true
+            }
+            return false
+        }
+        #expect(errored)
+        #expect(fixture.coordinator.canRetryLastFailure == true)
+
+        fixture.coordinator.retryLastFailedTranscription()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm."])
+        #expect(fixture.coordinator.canRetryLastFailure == false)
+    }
+
+    @Test("Starting without any downloaded model auto-downloads the recommended model, notifies twice, and then works")
+    func missingModelAutoDownloadsRecommendedAndNotifies() async {
+        // Start with a non-recommended model selected while no models exist on disk.
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                selectedModelID: "whisper-tiny",
+                modelUnloadDelay: .never
+            )
+        )
+        await fixture.speech.setStatus(.notDownloaded, for: SpeechModelCatalog.defaultModelID)
+        await fixture.speech.setPauseNextDownload(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+
+        let recommendedID = SpeechModelCatalog.recommendedModel.id
+        let startedDownload = await fixture.waitUntil {
+            fixture.coordinator.settings.selectedModelID == recommendedID
+                && (fixture.coordinator.modelStatuses[recommendedID]?.isDownloading == true)
+        }
+        #expect(startedDownload)
+        #expect(fixture.coordinator.session.phase == .idle)
+
+        let firstNotifications = await fixture.notifier.messages
+        #expect(firstNotifications.count == 1)
+        #expect(firstNotifications.first?.title.contains("Downloading") == true)
+
+        // Pressing dictation again while downloading notifies progress without launching a second download.
+        fixture.coordinator.startDictation()
+        let secondNoticePosted = await fixture.waitUntil {
+            fixture.coordinator.transientNotice?.contains("50%") == true
+        }
+        #expect(secondNoticePosted)
+        #expect(await fixture.speech.downloadedModelIDs == [recommendedID])
+
+        // Finish download: model preloads, posts Ready notification, and dictation works immediately.
+        await fixture.speech.resumePausedDownload()
+        let becameReady = await fixture.waitUntil {
+            fixture.coordinator.modelStatuses[recommendedID] == .loaded
+        }
+        #expect(becameReady)
+
+        let allNotifications = await fixture.notifier.messages
+        #expect(allNotifications.last?.title.contains("Ready") == true)
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm."])
+    }
+
+    @Test("Auto-download failure marks model failed and notifies the user")
+    func autoDownloadFailureNotifiesUser() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.speech.setStatus(.notDownloaded, for: SpeechModelCatalog.defaultModelID)
+        await fixture.speech.setFailNextDownload(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        let recommendedID = SpeechModelCatalog.recommendedModel.id
+        let failed = await fixture.waitUntil {
+            if case .failed = fixture.coordinator.modelStatuses[recommendedID] {
+                return true
+            }
+            return false
+        }
+        #expect(failed)
+
+        let messages = await fixture.notifier.messages
+        #expect(messages.last?.title.contains("Download Failed") == true)
+    }
+
+    @Test("Permissions are not requested on startup and are requested only when dictation starts")
+    func permissionsRequestedOnlyOnDictationStart() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.permissions.setSnapshot(
+            PermissionSnapshot(microphone: .notDetermined, accessibilityGranted: false)
+        )
+
+        await fixture.coordinator.bootstrap()
+        #expect(await fixture.permissions.microphoneRequestCount == 0)
+        #expect(await fixture.permissions.accessibilityRequestCount == 0)
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        #expect(await fixture.permissions.microphoneRequestCount == 1)
+        #expect(await fixture.permissions.accessibilityRequestCount == 1)
+        #expect(await fixture.permissions.openMicrophoneSettingsCount == 0)
+    }
+
+    @Test("Previously denied microphone opens Microphone settings when starting dictation")
+    func deniedMicrophoneOpensSettingsOnStart() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.permissions.setSnapshot(
+            PermissionSnapshot(microphone: .denied, accessibilityGranted: true)
+        )
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        let errored = await fixture.waitUntil {
+            if case .error = fixture.coordinator.session.phase {
+                return true
+            }
+            return false
+        }
+        #expect(errored)
+        #expect(await fixture.permissions.openMicrophoneSettingsCount == 1)
+        #expect(await fixture.permissions.microphoneRequestCount == 0)
+    }
+
+    @Test("First start with no model triggers recommended download and requests missing permissions")
+    func missingModelAlsoRequestsMissingPermissionsOnStart() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.speech.setStatus(.notDownloaded, for: SpeechModelCatalog.defaultModelID)
+        await fixture.permissions.setSnapshot(
+            PermissionSnapshot(microphone: .notDetermined, accessibilityGranted: false)
+        )
+        await fixture.coordinator.bootstrap()
+
+        #expect(await fixture.permissions.microphoneRequestCount == 0)
+        #expect(await fixture.permissions.accessibilityRequestCount == 0)
+
+        fixture.coordinator.startDictation()
+        let requestedBoth = await fixture.waitUntil {
+            fixture.coordinator.modelStatuses[SpeechModelCatalog.recommendedModel.id] == .loaded
+        }
+        #expect(requestedBoth)
+        #expect(await fixture.permissions.microphoneRequestCount == 1)
+        #expect(await fixture.permissions.accessibilityRequestCount == 1)
+    }
+
+    @Test("Delayed idle unload releases models only after the configured duration")
+    func delayedUnloadReleasesModelsAfterTimeout() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .minutes5))
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        // Still resident in memory before 5 minutes elapse.
+        #expect(await fixture.waitUntil { fixture.clock.waiterCount >= 1 })
+        #expect(await fixture.speech.unloadCount == 0)
+
+        await fixture.advanceClock(by: .seconds(300))
+        let unloaded = await fixture.waitUntil {
+            fixture.coordinator.modelStatuses[SpeechModelCatalog.defaultModelID] == .downloaded
+        }
+        #expect(unloaded)
+        #expect(await fixture.speech.unloadCount == 1)
+    }
+
+    @Test("Accessibility fallback shows transient clipboard notice and clears after 4 seconds")
+    func accessibilityFallbackShowsNotice() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setOutcome(.copiedToClipboardFallback)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(fixture.coordinator.transientNotice?.contains("Accessibility") == true)
+
+        await fixture.advanceClock(by: .seconds(4))
+        #expect(await fixture.waitUntil { fixture.coordinator.transientNotice == nil })
+    }
+
+    @Test("Silence auto-stop finishes listening once silence threshold elapses")
+    func silenceAutoStopFinishesSession() async {
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                silenceAutoStop: .seconds30,
+                modelUnloadDelay: .never
+            )
+        )
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        // Advance in polling intervals up to 30 seconds of silence.
+        for _ in 0..<3 {
+            await fixture.advanceClock(by: .seconds(10))
+        }
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .stopping })
+
+        // Advance past the 250 ms stop-tail to complete transcription.
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm."])
+    }
+
+    @Test("Keeps at most 10 recent transcripts, copies any selected entry, and clears history")
+    func recentTranscriptsCapCopyAndClear() async throws {
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                silenceAutoStop: .off,
+                modelUnloadDelay: .never,
+                removeFillerWords: false
+            )
+        )
+        await fixture.coordinator.bootstrap()
+
+        for index in 1...12 {
+            await fixture.speech.setTranscript("Utterance \(index)")
+            fixture.coordinator.startDictation()
+            #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+            fixture.coordinator.stopDictation()
+            await fixture.advanceClock(by: .milliseconds(250))
+            #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        }
+
+        let recent = fixture.coordinator.recentTranscripts
+        #expect(recent.count == 10)
+        #expect(recent.first?.text == "Utterance 12")
+        #expect(recent.last?.text == "Utterance 3")
+
+        let selected = try #require(recent.dropFirst(2).first)
+        fixture.coordinator.copyTranscript(selected)
+        let copied = await fixture.waitUntil {
+            fixture.coordinator.transientNotice == "Copied transcript."
+        }
+        #expect(copied)
+        #expect(await fixture.inserter.copiedTexts == ["Utterance 10"])
+
+        fixture.coordinator.clearRecentTranscripts()
+        #expect(fixture.coordinator.recentTranscripts.isEmpty)
+        #expect(fixture.coordinator.lastTranscript == nil)
+    }
+
+    @Test("RecentTranscript menuPreview collapses whitespace and truncates long text")
+    func recentTranscriptMenuPreview() {
+        let short = RecentTranscript(text: "Line one\n\n   line two")
+        #expect(short.menuPreview(maxLength: 55) == "Line one line two")
+
+        let long = RecentTranscript(text: "This is a much longer transcript intended for menu truncation")
+        let preview = long.menuPreview(maxLength: 20)
+        #expect(preview.count == 20)
+        #expect(preview.hasSuffix("…"))
+    }
+
+    @Test("Recent transcripts are not persisted or loaded when opt-in persistence is off")
+    func recentTranscriptsStayInMemoryByDefault() async {
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                silenceAutoStop: .off,
+                modelUnloadDelay: .never,
+                persistRecentTranscripts: false
+            ),
+            initialStoredTranscripts: [RecentTranscript(text: "Stale disk entry")]
+        )
+        await fixture.coordinator.bootstrap()
+
+        #expect(fixture.coordinator.recentTranscripts.isEmpty)
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(fixture.coordinator.recentTranscripts.count == 1)
+        #expect(fixture.transcriptStore.saveCount == 0)
+    }
+
+    @Test("Opt-in persistence loads saved transcripts, saves new ones, and clears disk when disabled")
+    func optInTranscriptPersistenceLifecycle() async {
+        let existing = RecentTranscript(text: "Previous session note")
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                silenceAutoStop: .off,
+                modelUnloadDelay: .never,
+                removeFillerWords: false,
+                persistRecentTranscripts: true
+            ),
+            initialStoredTranscripts: [existing]
+        )
+        await fixture.coordinator.bootstrap()
+
+        #expect(fixture.coordinator.recentTranscripts == [existing])
+
+        await fixture.speech.setTranscript("New note")
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(fixture.transcriptStore.stored.map(\.text) == ["New note", "Previous session note"])
+
+        // Disabling persistence clears saved transcripts from disk immediately.
+        fixture.coordinator.updateSettings { $0.persistRecentTranscripts = false }
+        #expect(fixture.transcriptStore.stored.isEmpty)
+        #expect(fixture.transcriptStore.clearCount == 1)
+    }
+}

@@ -1,0 +1,109 @@
+import AppKit
+import DictateCore
+import SwiftUI
+
+@MainActor
+final class AppRuntime {
+    let coordinator: DictationCoordinator
+    let hudController: RecordingHUDController
+    private var hasBootstrapped = false
+    private var isShuttingDown = false
+
+    init() {
+        let layout = ModelStorageLayout()
+        let dependencies = DictationCoordinatorDependencies(
+            settingsStore: JSONSettingsStore(),
+            transcriptStore: JSONRecentTranscriptStore(),
+            audioCapture: AVAudioCaptureService(),
+            speechEngine: CompositeSpeechEngine(layout: layout),
+            textInserter: PasteboardTextInserter(),
+            shortcutMonitor: CGEventShortcutMonitor(),
+            soundPlayer: SystemSoundPlayer(),
+            permissions: MacOSPermissionService(),
+            launchAtLogin: LaunchAtLoginService(),
+            notifications: MacOSUserNotificationService()
+        )
+        let coordinator = DictationCoordinator(dependencies: dependencies)
+        self.coordinator = coordinator
+        self.hudController = RecordingHUDController(coordinator: coordinator)
+    }
+
+    func startIfNeeded() {
+        guard !hasBootstrapped else {
+            return
+        }
+        hasBootstrapped = true
+        hudController.startObserving()
+        Task {
+            await coordinator.bootstrap()
+        }
+    }
+
+    func shutdownOnce() async {
+        guard !isShuttingDown else {
+            return
+        }
+        isShuttingDown = true
+        hudController.stopObserving()
+        await coordinator.shutdown()
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let runtime = AppRuntime()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = notification
+        NSApplication.shared.setActivationPolicy(.accessory)
+        runtime.startIfNeeded()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task { @MainActor in
+            await runtime.shutdownOnce()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+private struct MenuBarLabelView: View {
+    let coordinator: DictationCoordinator
+
+    var body: some View {
+        Image(systemName: iconName)
+    }
+
+    private var iconName: String {
+        switch coordinator.session.phase {
+        case .idle:
+            return "mic"
+        case .starting, .listening:
+            return "mic.fill"
+        case .stopping:
+            return "waveform"
+        case .error:
+            return "exclamationmark.triangle"
+        }
+    }
+}
+
+@main
+struct DictateApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuBarView(coordinator: appDelegate.runtime.coordinator)
+        } label: {
+            MenuBarLabelView(coordinator: appDelegate.runtime.coordinator)
+        }
+        .menuBarExtraStyle(.menu)
+
+        Window("Dictate Settings", id: SettingsWindowID.main) {
+            SettingsView(coordinator: appDelegate.runtime.coordinator)
+        }
+        .windowResizability(.contentSize)
+    }
+}

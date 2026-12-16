@@ -1,0 +1,16 @@
+.build/
+.swiftpm/
+.DS_Store
+dist/
+*.dmg
+*.dmg.sha256
+*.app
+*.xcworkspace
+*.xcodeproj
+xcuserdata/
+DerivedData/
+*.p12
+*.p8
+*.cer
+*.mobileprovision
+*.provisionprofile
