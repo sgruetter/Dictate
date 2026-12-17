@@ -139,6 +139,8 @@ public actor AVAudioCaptureService: AudioCapturing {
         let ratio = Self.targetSampleRate / inputFormat.sampleRate
         let initialCapacity = max(AVAudioFrameCount(4_096 * ratio) + 256, 1_024)
         let reusableBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: initialCapacity)
+        // Lock-protected handoff for passing non-Sendable AVAudioPCMBuffer into AVAudioConverterInputBlock.
+        let pendingInput = OSAllocatedUnfairLock<AVAudioPCMBuffer?>(uncheckedState: nil)
 
         inputNode.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { buffer, _ in
             let estimatedFrames = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64, 256)
@@ -153,15 +155,19 @@ public actor AVAudioCaptureService: AudioCapturing {
             }
 
             var conversionError: NSError?
-            var consumed = false
+            pendingInput.withLockUnchecked { $0 = buffer }
+            defer { pendingInput.withLockUnchecked { $0 = nil } }
             let status = converter.convert(to: convertedBuffer, error: &conversionError) { _, outStatus in
-                if consumed {
+                let nextBuffer = pendingInput.withLockUnchecked { stored -> AVAudioPCMBuffer? in
+                    defer { stored = nil }
+                    return stored
+                }
+                guard let nextBuffer else {
                     outStatus.pointee = .noDataNow
                     return nil
                 }
-                consumed = true
                 outStatus.pointee = .haveData
-                return buffer
+                return nextBuffer
             }
 
             guard status != .error, conversionError == nil else {
