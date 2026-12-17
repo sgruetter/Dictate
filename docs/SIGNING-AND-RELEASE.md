@@ -1,6 +1,19 @@
 # Signing, Notarization, and Release Packaging
 
-`Dictate` builds, signs inside-out, notarizes, and publishes Apple Silicon `.dmg` releases directly from your Mac using [Config/Info.plist](../Config/Info.plist), [Config/Dictate.entitlements](../Config/Dictate.entitlements), and the shell scripts under `scripts/`.
+`Dictate` uses [Config/Info.plist](../Config/Info.plist), [Config/Dictate.entitlements](../Config/Dictate.entitlements), shell scripts under `scripts/`, and GitHub Actions workflows under `.github/workflows/` to build, sign inside-out, double-notarize, and publish Apple Silicon `.dmg` releases.
+
+## Automated GitHub Releases (Recommended)
+
+Pushing a semantic version tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [.github/workflows/release.yml](../.github/workflows/release.yml) on `macos-26` (`arm64`). The workflow runs `make check`, imports your `Developer ID Application` certificate into an isolated temporary keychain, signs and double-notarizes both `Dictate.app` and `Dictate-<version>-arm64.dmg`, verifies Gatekeeper (`spctl --assess`), generates `Dictate-<version>-arm64.dmg.sha256`, deletes temporary credentials, and publishes the GitHub Release.
+
+Configure these repository secrets under **Settings -> Secrets and variables -> Actions**:
+
+- `DEVELOPER_ID_CERT_P12_BASE64`: Base64-encoded `.p12` export of your `Developer ID Application` certificate and private key.
+- `DEVELOPER_ID_CERT_PASSWORD`: Password used when exporting the `.p12` file.
+- `APPLE_API_KEY_P8_BASE64`: Base64-encoded App Store Connect API private key (`.p8`).
+- `APPLE_API_KEY_ID`: App Store Connect API Key ID.
+- `APPLE_API_ISSUER_ID`: App Store Connect Issuer UUID.
+- `DEVELOPER_ID_IDENTITY` (optional): Exact certificate Common Name if multiple Developer ID certificates exist in the `.p12`.
 
 ## Local Install
 
@@ -17,47 +30,18 @@ make install
 
 Using a persistent certificate (`Developer ID Application` or `Apple Development`) keeps the designated requirement stable across rebuilds so macOS preserves Microphone and Accessibility permissions.
 
-## Building a Signed and Notarized `.dmg` Locally
+## Building or Publishing Locally
 
-To create a Gatekeeper-clean `.dmg` for other Macs, sign with a `Developer ID Application` certificate and notarize with Apple's `notarytool`:
+To build a signed and notarized `.dmg` locally:
 
-1. Verify your `Developer ID Application` certificate is in Keychain:
-   ```bash
-   security find-identity -v -p codesigning
-   ```
-2. Store notarization credentials once in Keychain:
-   ```bash
-   xcrun notarytool store-credentials "dictate-notary" \
-     --apple-id "you@example.com" \
-     --team-id "YOUR_TEAM_ID" \
-     --password "app-specific-password"
-   ```
-3. Build, sign, notarize, staple (both `.app` and `.dmg`), verify with `spctl`, and generate SHA-256 checksums:
-   ```bash
-   APP_VERSION=0.1.0 REQUIRE_DEVELOPER_ID=1 NOTARY_PROFILE=dictate-notary make dmg
-   ```
+```bash
+APP_VERSION=0.1.0 REQUIRE_DEVELOPER_ID=1 NOTARY_PROFILE=dictate-notary make dmg
+```
 
-Output artifacts:
-
-- `dist/Dictate-<version>-arm64.dmg`
-- `dist/Dictate-<version>-arm64.dmg.sha256`
-
-## Publishing a GitHub Release Locally
-
-`make release-github` runs `make check`, builds and double-notarizes `Dictate-<version>-arm64.dmg` (requiring a `Developer ID Application` certificate and notarization credentials), creates and pushes the git tag, and uploads the `.dmg` and `.sha256` assets to GitHub Releases via `gh`:
+To build, sign, notarize, tag, and publish locally via `gh` instead of GitHub Actions:
 
 ```bash
 VERSION=v0.1.0 NOTARY_PROFILE=dictate-notary make release-github
-```
-
-To use an App Store Connect API key instead of a Keychain notary profile:
-
-```bash
-VERSION=v0.1.0 \
-APPLE_API_KEY_PATH=/path/to/AuthKey.p8 \
-APPLE_API_KEY_ID=YOUR_KEY_ID \
-APPLE_API_ISSUER_ID=YOUR_ISSUER_UUID \
-make release-github
 ```
 
 ## Entitlements and Hardened Runtime

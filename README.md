@@ -50,7 +50,7 @@ make install
 make dmg
 ```
 
-See [docs/SIGNING-AND-RELEASE.md](docs/SIGNING-AND-RELEASE.md) for Developer ID signing, Apple notarization, and publishing a local DMG release to GitHub via `make release-github`.
+See [docs/SIGNING-AND-RELEASE.md](docs/SIGNING-AND-RELEASE.md) for automated GitHub Actions tag releases (`v*`), Apple Developer ID signing, and notarization setup.
 
 ## Commands
 
