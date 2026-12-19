@@ -98,6 +98,15 @@ public struct RecentTranscript: Identifiable, Codable, Equatable, Sendable {
         let prefixEnd = singleLine.index(singleLine.startIndex, offsetBy: maxLength - 1)
         return "\(singleLine[..<prefixEnd])…"
     }
+
+    public func menuTooltip(preview: String? = nil, previewMaxLength: Int = 55) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPreview = preview ?? menuPreview(maxLength: previewMaxLength)
+        guard !trimmed.isEmpty, trimmed != resolvedPreview else {
+            return nil
+        }
+        return trimmed
+    }
 }
 
 public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable {
@@ -218,6 +227,22 @@ public final class DictationCoordinator {
 
     public var activeModel: SpeechModelDescriptor {
         SpeechModelCatalog.model(for: settings.selectedModelID) ?? SpeechModelCatalog.defaultModel
+    }
+
+    public var activeModelStatus: SpeechModelStatus {
+        modelStatuses[activeModel.id] ?? .notDownloaded
+    }
+
+    public var isReadyForDictation: Bool {
+        guard !hasMissingPermissions else {
+            return false
+        }
+        switch activeModelStatus {
+        case .downloaded, .loaded:
+            return true
+        case .notDownloaded, .downloading, .preparing, .failed:
+            return false
+        }
     }
 
     public var canRetryLastFailure: Bool {

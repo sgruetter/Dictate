@@ -1013,13 +1013,19 @@ struct DictationCoordinatorTests {
 
     @Test("RecentTranscript menuPreview collapses whitespace and truncates long text")
     func recentTranscriptMenuPreview() {
+        let singleLine = RecentTranscript(text: "Short note.")
+        #expect(singleLine.menuPreview(maxLength: 55) == "Short note.")
+        #expect(singleLine.menuTooltip(previewMaxLength: 55) == nil)
+
         let short = RecentTranscript(text: "Line one\n\n   line two")
         #expect(short.menuPreview(maxLength: 55) == "Line one line two")
+        #expect(short.menuTooltip(previewMaxLength: 55) == "Line one\n\n   line two")
 
         let long = RecentTranscript(text: "This is a much longer transcript intended for menu truncation")
         let preview = long.menuPreview(maxLength: 20)
         #expect(preview.count == 20)
         #expect(preview.hasSuffix("…"))
+        #expect(long.menuTooltip(preview: preview) == long.text)
     }
 
     @Test("Recent transcripts are not persisted or loaded when opt-in persistence is off")

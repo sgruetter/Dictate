@@ -3,23 +3,14 @@ import DictateCore
 import SwiftUI
 
 private enum MenuStatusTone {
-    case ready
-    case active
     case working
-    case warning
     case error
     case inactive
 
     var color: NSColor {
         switch self {
-        case .ready:
-            return .systemGreen
-        case .active:
-            return .systemRed
         case .working:
             return .systemBlue
-        case .warning:
-            return .systemOrange
         case .error:
             return .systemRed
         case .inactive:
@@ -60,10 +51,12 @@ struct MenuBarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label {
-                Text(statusLine)
-            } icon: {
-                Image(nsImage: MenuStatusDotCache.image(for: statusTone))
+            if let banner = statusBanner {
+                Label {
+                    Text(banner.text)
+                } icon: {
+                    Image(nsImage: MenuStatusDotCache.image(for: banner.tone))
+                }
             }
 
             if coordinator.hasMissingPermissions {
@@ -72,13 +65,9 @@ struct MenuBarView: View {
                 }
             }
 
-            if coordinator.updateCapabilities.availableUpdateVersion != nil {
-                Button("Install Update") {
-                    coordinator.checkForUpdates()
-                }
+            if hasTopBannerSection {
+                Divider()
             }
-
-            Divider()
 
             Button(primaryActionTitle) {
                 coordinator.toggleDictationManually()
@@ -86,7 +75,7 @@ struct MenuBarView: View {
             .disabled(!coordinator.session.phase.canStart && !coordinator.session.phase.isUnderway)
 
             if coordinator.session.phase.isUnderway {
-                Button("Cancel Dictation (Esc)") {
+                Button("Cancel Dictation") {
                     coordinator.cancelDictation()
                 }
             }
@@ -97,20 +86,20 @@ struct MenuBarView: View {
                 }
             }
 
-            Menu(transcriptsTitle) {
-                if coordinator.recentTranscripts.isEmpty {
-                    Text("No transcripts")
-                } else {
-                    ForEach(coordinator.recentTranscripts) { entry in
-                        Button(entry.menuPreview()) {
-                            coordinator.copyTranscript(entry)
+            if coordinator.settings.transcriptHistoryLimit.isEnabled {
+                Menu("Transcripts") {
+                    if coordinator.recentTranscripts.isEmpty {
+                        Text("No transcripts")
+                    } else {
+                        ForEach(coordinator.recentTranscripts) { entry in
+                            transcriptMenuItem(for: entry)
                         }
-                    }
 
-                    Divider()
+                        Divider()
 
-                    Button("Clear Transcripts") {
-                        coordinator.clearRecentTranscripts()
+                        Button("Clear Transcripts") {
+                            coordinator.clearRecentTranscripts()
+                        }
                     }
                 }
             }
@@ -131,73 +120,55 @@ struct MenuBarView: View {
         }
     }
 
-    private var statusTone: MenuStatusTone {
-        switch coordinator.session.phase {
-        case .idle:
-            let modelStatus = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
-            if modelStatus.isDownloading || modelStatus.isPreparing {
-                return .working
-            }
-            if coordinator.hasMissingPermissions {
-                return .warning
-            }
-            return modelStatus.isReadyLocally ? .ready : .inactive
-        case .starting, .listening:
-            return .active
-        case .stopping:
-            return .working
-        case .error:
-            return .error
-        }
+    private var hasTopBannerSection: Bool {
+        statusBanner != nil || coordinator.hasMissingPermissions
     }
 
-    private var statusLine: String {
+    private var statusBanner: (text: String, tone: MenuStatusTone)? {
         switch coordinator.session.phase {
-        case .idle:
-            let modelStatus = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
-            if case .downloading(let progress) = modelStatus {
-                let percent = Int((progress * 100).rounded())
-                return "Downloading \(coordinator.activeModel.displayName) (\(percent)%)..."
-            }
-            if modelStatus.isPreparing {
-                return "Preparing \(coordinator.activeModel.displayName)..."
-            }
-            if !coordinator.permissions.accessibilityGranted || coordinator.permissions.microphone != .granted {
-                return "Permissions needed — click Start Dictation to allow"
-            }
-            if coordinator.needsInputMonitoringPermission {
-                return "Input Monitoring needed for per-keyboard shortcuts"
-            }
-            if modelStatus.isReadyLocally {
-                return "Ready — \(coordinator.activeModel.displayName)"
-            }
-            if let shortcutLabel = coordinator.settings.primaryShortcutDisplayString {
-                return "Ready — press \(shortcutLabel) to download model"
-            }
-            return "Ready — click Start Dictation to download model"
-        case .starting:
-            return "Starting microphone..."
-        case .listening:
-            return "Listening..."
-        case .stopping:
-            return coordinator.isLoadingModelForTranscription
-                ? "Loading \(coordinator.activeModel.displayName)..."
-                : "Transcribing locally..."
         case .error(let message):
-            return "Error: \(message)"
+            return ("Error: \(message)", .error)
+        case .stopping:
+            if coordinator.isLoadingModelForTranscription {
+                return ("Loading \(coordinator.activeModel.displayName)...", .working)
+            }
+            return nil
+        case .starting, .listening:
+            return nil
+        case .idle:
+            switch coordinator.activeModelStatus {
+            case .downloading(let progress):
+                let percent = Int((progress * 100).rounded())
+                return ("Downloading \(coordinator.activeModel.displayName) (\(percent)%)...", .working)
+            case .preparing:
+                return ("Preparing \(coordinator.activeModel.displayName)...", .working)
+            case .failed(let message):
+                return ("Model error: \(message)", .error)
+            case .notDownloaded:
+                guard !coordinator.hasMissingPermissions else {
+                    return nil
+                }
+                return ("Model not downloaded", .inactive)
+            case .downloaded, .loaded:
+                return nil
+            }
         }
-    }
-
-    private var transcriptsTitle: String {
-        let count = coordinator.recentTranscripts.count
-        return count == 0 ? "Transcripts" : "Transcripts (\(count))"
     }
 
     private var primaryActionTitle: String {
-        let baseTitle = coordinator.session.phase.isUnderway ? "Stop Dictation" : "Start Dictation"
-        guard let shortcutLabel = coordinator.settings.primaryShortcutDisplayString else {
-            return baseTitle
+        coordinator.session.phase.isUnderway ? "Stop Dictation" : "Start Dictation"
+    }
+
+    @ViewBuilder
+    private func transcriptMenuItem(for entry: RecentTranscript) -> some View {
+        let preview = entry.menuPreview()
+        let button = Button(preview) {
+            coordinator.copyTranscript(entry)
         }
-        return "\(baseTitle) (\(shortcutLabel))"
+        if let tooltip = entry.menuTooltip(preview: preview) {
+            button.help(tooltip)
+        } else {
+            button
+        }
     }
 }

@@ -267,11 +267,10 @@ private struct SidebarStatusFooter: View {
     let coordinator: DictationCoordinator
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Divider()
-                .padding(.bottom, 4)
-
-            HStack(spacing: 6) {
+        Button {
+            coordinator.selectedSettingsTab = coordinator.hasMissingPermissions ? .permissions : .models
+        } label: {
+            HStack(spacing: 7) {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 7, height: 7)
@@ -280,16 +279,13 @@ private struct SidebarStatusFooter: View {
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Text(coordinator.activeModel.displayName)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(.plain)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 16)
-        .padding(.top, 6)
+        .padding(.top, 8)
         .padding(.bottom, 16)
     }
 
@@ -297,25 +293,34 @@ private struct SidebarStatusFooter: View {
         if coordinator.hasMissingPermissions {
             return .orange
         }
-        let status = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
-        if status.isDownloading || status.isPreparing {
+        switch coordinator.activeModelStatus {
+        case .downloading, .preparing:
             return .blue
+        case .downloaded, .loaded:
+            return .green
+        case .failed:
+            return .red
+        case .notDownloaded:
+            return .secondary
         }
-        return status.isReadyLocally ? .green : .secondary
     }
 
     private var statusLabel: String {
         if coordinator.hasMissingPermissions {
             return "Permissions needed"
         }
-        let status = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
-        if case .downloading(let progress) = status {
+        switch coordinator.activeModelStatus {
+        case .downloading(let progress):
             return "Downloading (\(Int((progress * 100).rounded()))%)"
+        case .preparing:
+            return "Preparing…"
+        case .downloaded, .loaded:
+            return "Ready"
+        case .failed:
+            return "Model error"
+        case .notDownloaded:
+            return "Model not downloaded"
         }
-        if status.isPreparing {
-            return "Preparing model…"
-        }
-        return status.isReadyLocally ? "Ready locally" : "Model not downloaded"
     }
 }
 

@@ -75,14 +75,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 private enum MenuBarIconCache {
-    private static let canvasSize = NSSize(width: 18, height: 18)
-    private static var images: [String: NSImage] = [:]
+    private struct Key: Hashable {
+        let symbolName: String
+        let dimmed: Bool
+    }
 
-    static func image(named symbolName: String) -> NSImage {
-        if let cached = images[symbolName] {
+    private static let canvasSize = NSSize(width: 18, height: 18)
+    private static var images: [Key: NSImage] = [:]
+
+    static func image(named symbolName: String, dimmed: Bool) -> NSImage {
+        let key = Key(symbolName: symbolName, dimmed: dimmed)
+        if let cached = images[key] {
             return cached
         }
         let size = canvasSize
+        let fraction: CGFloat = dimmed ? 0.45 : 1.0
         // Render every menu-bar symbol into the same fixed-size canvas so NSStatusItem width never shifts on state changes.
         let fixedImage = NSImage(size: size, flipped: false) { rect in
             let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
@@ -99,11 +106,11 @@ private enum MenuBarIconCache {
                 width: symbolSize.width,
                 height: symbolSize.height
             )
-            symbol.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1)
+            symbol.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: fraction)
             return true
         }
         fixedImage.isTemplate = true
-        images[symbolName] = fixedImage
+        images[key] = fixedImage
         return fixedImage
     }
 }
@@ -112,7 +119,7 @@ private struct MenuBarLabelView: View {
     let coordinator: DictationCoordinator
 
     var body: some View {
-        Image(nsImage: MenuBarIconCache.image(named: iconName))
+        Image(nsImage: MenuBarIconCache.image(named: iconName, dimmed: isDimmed))
             .accessibilityLabel("Dictate")
     }
 
@@ -127,6 +134,10 @@ private struct MenuBarLabelView: View {
         case .error:
             return "exclamationmark.triangle"
         }
+    }
+
+    private var isDimmed: Bool {
+        coordinator.session.phase == .idle && !coordinator.isReadyForDictation
     }
 }
 
