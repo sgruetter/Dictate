@@ -74,7 +74,7 @@ public struct DictationTimingConfiguration: Sendable {
 }
 
 public struct RecentTranscript: Identifiable, Codable, Equatable, Sendable {
-    public static let maxHistoryCount = 10
+    public static let maxHistoryCount = TranscriptHistoryLimitOption.maxStoredCount
 
     public let id: UUID
     public let text: String
@@ -142,7 +142,6 @@ private struct TrackedPreload {
 @MainActor
 @Observable
 public final class DictationCoordinator {
-    public static let maxRecentTranscripts = RecentTranscript.maxHistoryCount
     public static let updateProbeCooldown: Duration = .seconds(300)
 
     public private(set) var settings: DictationSettings
@@ -207,9 +206,9 @@ public final class DictationCoordinator {
         self.timing = timing
         let loadedSettings = dependencies.settingsStore.load()
         self.settings = loadedSettings
-        if loadedSettings.persistRecentTranscripts {
+        if loadedSettings.transcriptHistoryLimit.isEnabled, loadedSettings.persistRecentTranscripts {
             self.recentTranscripts = Array(
-                dependencies.transcriptStore.load().prefix(Self.maxRecentTranscripts)
+                dependencies.transcriptStore.load().prefix(loadedSettings.transcriptHistoryLimit.maxCount)
             )
         }
         for model in SpeechModelCatalog.all {
@@ -575,13 +574,27 @@ public final class DictationCoordinator {
         if updated.modelUnloadDelay != previous.modelUnloadDelay, session.phase == .idle {
             scheduleIdleModelUnload()
         }
-        if updated.persistRecentTranscripts != previous.persistRecentTranscripts {
-            if updated.persistRecentTranscripts {
-                if !recentTranscripts.isEmpty {
-                    savePersistedTranscriptsWithNotice()
-                }
-            } else {
+        let limitChanged = updated.transcriptHistoryLimit != previous.transcriptHistoryLimit
+        let persistChanged = updated.persistRecentTranscripts != previous.persistRecentTranscripts
+        if limitChanged || persistChanged {
+            if !updated.transcriptHistoryLimit.isEnabled {
+                recentTranscripts.removeAll()
                 clearPersistedTranscriptsWithNotice()
+            } else {
+                let limit = updated.transcriptHistoryLimit.maxCount
+                let trimmed = recentTranscripts.count > limit
+                if trimmed {
+                    recentTranscripts.removeSubrange(limit...)
+                }
+                if !updated.persistRecentTranscripts {
+                    if persistChanged {
+                        clearPersistedTranscriptsWithNotice()
+                    }
+                } else if persistChanged || trimmed {
+                    if !recentTranscripts.isEmpty {
+                        savePersistedTranscriptsWithNotice()
+                    }
+                }
             }
         }
     }
@@ -1067,9 +1080,13 @@ public final class DictationCoordinator {
     }
 
     private func recordTranscript(_ text: String) {
+        let limit = settings.transcriptHistoryLimit.maxCount
+        guard limit > 0 else {
+            return
+        }
         recentTranscripts.insert(RecentTranscript(text: text), at: 0)
-        if recentTranscripts.count > Self.maxRecentTranscripts {
-            recentTranscripts.removeSubrange(Self.maxRecentTranscripts...)
+        if recentTranscripts.count > limit {
+            recentTranscripts.removeSubrange(limit...)
         }
         if settings.persistRecentTranscripts {
             savePersistedTranscriptsWithNotice()

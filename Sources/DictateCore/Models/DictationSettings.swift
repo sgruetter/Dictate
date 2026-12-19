@@ -80,6 +80,45 @@ public enum ModelUnloadOption: Int, CaseIterable, Codable, Hashable, Sendable {
     }
 }
 
+public enum TranscriptHistoryLimitOption: Int, CaseIterable, Codable, Hashable, Sendable {
+    case off = 0
+    case entries10 = 10
+    case entries25 = 25
+    case entries50 = 50
+    case entries100 = 100
+    case entries500 = 500
+    case entries1000 = 1_000
+
+    public static let maxStoredCount = entries1000.rawValue
+
+    public var isEnabled: Bool {
+        rawValue > 0
+    }
+
+    public var maxCount: Int {
+        rawValue
+    }
+
+    public var displayName: String {
+        switch self {
+        case .off:
+            return "Off"
+        case .entries10:
+            return "10 transcripts"
+        case .entries25:
+            return "25 transcripts"
+        case .entries50:
+            return "50 transcripts"
+        case .entries100:
+            return "100 transcripts"
+        case .entries500:
+            return "500 transcripts"
+        case .entries1000:
+            return "1,000 transcripts"
+        }
+    }
+}
+
 public struct DictationSettings: Codable, Equatable, Sendable {
     public static let maxVocabularyEntries = 200
     public static let maxVocabularyPhraseLength = 120
@@ -100,6 +139,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var vocabulary: [VocabularyEntry]
     public var selectedMicrophoneUID: String?
     public var launchAtLogin: Bool
+    public var transcriptHistoryLimit: TranscriptHistoryLimitOption
     public var persistRecentTranscripts: Bool
 
     public init(
@@ -117,6 +157,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         vocabulary: [VocabularyEntry] = [],
         selectedMicrophoneUID: String? = nil,
         launchAtLogin: Bool = false,
+        transcriptHistoryLimit: TranscriptHistoryLimitOption = .entries10,
         persistRecentTranscripts: Bool = false
     ) {
         let resolvedModel =
@@ -135,6 +176,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         self.vocabulary = Self.sanitizeVocabulary(vocabulary)
         self.selectedMicrophoneUID = selectedMicrophoneUID
         self.launchAtLogin = launchAtLogin
+        self.transcriptHistoryLimit = transcriptHistoryLimit
         self.persistRecentTranscripts = persistRecentTranscripts
     }
 
@@ -214,6 +256,9 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         self.vocabulary = Self.sanitizeVocabulary(decodedVocabulary)
         self.selectedMicrophoneUID = try container.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
         self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.transcriptHistoryLimit =
+            (try? container.decodeIfPresent(TranscriptHistoryLimitOption.self, forKey: .transcriptHistoryLimit))
+            ?? .entries10
         self.persistRecentTranscripts =
             try container.decodeIfPresent(Bool.self, forKey: .persistRecentTranscripts) ?? false
     }

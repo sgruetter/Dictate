@@ -526,16 +526,40 @@ private struct GeneralSettingsTab: View {
                     }
                 }
 
-                Toggle(
-                    isOn: Binding(
-                        get: { coordinator.settings.persistRecentTranscripts },
-                        set: { enabled in
-                            coordinator.updateSettings { $0.persistRecentTranscripts = enabled }
+                Picker(
+                    selection: Binding(
+                        get: { coordinator.settings.transcriptHistoryLimit },
+                        set: { option in
+                            coordinator.updateSettings { $0.transcriptHistoryLimit = option }
                         }
                     )
                 ) {
-                    Text("Save transcript history across restarts")
-                    Text("Stores up to 10 transcripts locally when enabled. Turning this off deletes saved history.")
+                    ForEach(TranscriptHistoryLimitOption.allCases, id: \.self) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                } label: {
+                    Text("Transcript history")
+                    Text(
+                        coordinator.settings.transcriptHistoryLimit.isEnabled
+                            ? "Keeps recent transcripts in memory so you can copy them from the menu bar."
+                            : "Off. Transcripts are discarded immediately after pasting."
+                    )
+                }
+
+                if coordinator.settings.transcriptHistoryLimit.isEnabled {
+                    Toggle(
+                        isOn: Binding(
+                            get: { coordinator.settings.persistRecentTranscripts },
+                            set: { enabled in
+                                coordinator.updateSettings { $0.persistRecentTranscripts = enabled }
+                            }
+                        )
+                    ) {
+                        Text("Save transcript history across restarts")
+                        Text(
+                            "Stores up to \(coordinator.settings.transcriptHistoryLimit.displayName) locally on disk. Turning this off deletes saved history."
+                        )
+                    }
                 }
             }
         }

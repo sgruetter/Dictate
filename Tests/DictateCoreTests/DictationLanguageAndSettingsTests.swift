@@ -31,7 +31,8 @@ struct DictationLanguageAndSettingsTests {
               "languageCode": "not-a-real-lang",
               "shortcutMode": "unknown-mode",
               "silenceAutoStop": 999,
-              "modelUnloadDelay": 12345
+              "modelUnloadDelay": 12345,
+              "transcriptHistoryLimit": 7777
             }
             """
         let data = try #require(json.data(using: .utf8))
@@ -46,6 +47,7 @@ struct DictationLanguageAndSettingsTests {
         #expect(decoded.autoPunctuateSentences == true)
         #expect(decoded.spokenFormattingCommands == true)
         #expect(decoded.appendTrailingSpace == true)
+        #expect(decoded.transcriptHistoryLimit == .entries10)
         #expect(decoded.persistRecentTranscripts == false)
     }
 
@@ -89,6 +91,7 @@ struct DictationLanguageAndSettingsTests {
             vocabulary: [VocabularyEntry(spoken: "dictate", replacement: "Dictate")],
             selectedMicrophoneUID: "usb-mic-1",
             launchAtLogin: true,
+            transcriptHistoryLimit: .entries100,
             persistRecentTranscripts: true
         )
         try store.save(custom)
@@ -101,7 +104,7 @@ struct DictationLanguageAndSettingsTests {
         #expect(permissions.intValue == 0o600)
     }
 
-    @Test("JSONRecentTranscriptStore enforces 0600 permissions, 10-item cap, and clear deletes file")
+    @Test("JSONRecentTranscriptStore enforces 0600 permissions, 1,000-item cap, and clear deletes file")
     func recentTranscriptStorePersistenceAndPermissions() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("dictate-transcripts-test-\(UUID().uuidString)", isDirectory: true)
@@ -111,13 +114,13 @@ struct DictationLanguageAndSettingsTests {
         let store = JSONRecentTranscriptStore(fileURL: fileURL)
         #expect(store.load().isEmpty)
 
-        let entries = (1...12).map { RecentTranscript(text: "Entry \($0)") }
+        let entries = (1...1_005).map { RecentTranscript(text: "Entry \($0)") }
         try store.save(entries)
 
         let loaded = store.load()
-        #expect(loaded.count == 10)
+        #expect(loaded.count == TranscriptHistoryLimitOption.maxStoredCount)
         #expect(loaded.first?.text == "Entry 1")
-        #expect(loaded.last?.text == "Entry 10")
+        #expect(loaded.last?.text == "Entry 1000")
 
         let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path(percentEncoded: false))
         let permissions = try #require(attributes[.posixPermissions] as? NSNumber)

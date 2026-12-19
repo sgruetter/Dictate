@@ -1078,6 +1078,56 @@ struct DictationCoordinatorTests {
         #expect(fixture.transcriptStore.clearCount == 1)
     }
 
+    @Test("Transcript history limit Off discards new transcripts, skips loading disk, and wipes existing history")
+    func transcriptHistoryLimitOffRetainsNothing() async {
+        let existing = RecentTranscript(text: "Old note")
+        let offAtLaunch = CoordinatorFixture(
+            settings: DictationSettings(
+                silenceAutoStop: .off,
+                modelUnloadDelay: .never,
+                transcriptHistoryLimit: .off,
+                persistRecentTranscripts: true
+            ),
+            initialStoredTranscripts: [existing]
+        )
+        await offAtLaunch.coordinator.bootstrap()
+        #expect(offAtLaunch.coordinator.recentTranscripts.isEmpty)
+
+        await offAtLaunch.speech.setTranscript("Secret phrase")
+        offAtLaunch.coordinator.startDictation()
+        #expect(await offAtLaunch.waitUntil { offAtLaunch.coordinator.session.phase == .listening })
+        offAtLaunch.coordinator.stopDictation()
+        await offAtLaunch.advanceClock(by: .milliseconds(250))
+        #expect(await offAtLaunch.waitUntil { offAtLaunch.coordinator.session.phase == .idle })
+
+        #expect(offAtLaunch.coordinator.recentTranscripts.isEmpty)
+        #expect(offAtLaunch.transcriptStore.saveCount == 0)
+
+        // Switching from enabled to Off wipes both in-memory and disk history immediately.
+        let active = CoordinatorFixture(
+            settings: DictationSettings(
+                silenceAutoStop: .off,
+                modelUnloadDelay: .never,
+                removeFillerWords: false,
+                autoPunctuateSentences: false,
+                transcriptHistoryLimit: .entries25,
+                persistRecentTranscripts: true
+            ),
+            initialStoredTranscripts: (1...15).map { RecentTranscript(text: "Item \($0)") }
+        )
+        await active.coordinator.bootstrap()
+        #expect(active.coordinator.recentTranscripts.count == 15)
+
+        active.coordinator.updateSettings { $0.transcriptHistoryLimit = .entries10 }
+        #expect(active.coordinator.recentTranscripts.count == 10)
+        #expect(active.transcriptStore.stored.count == 10)
+
+        active.coordinator.updateSettings { $0.transcriptHistoryLimit = .off }
+        #expect(active.coordinator.recentTranscripts.isEmpty)
+        #expect(active.transcriptStore.stored.isEmpty)
+        #expect(active.transcriptStore.clearCount == 1)
+    }
+
     @Test("Input Monitoring is needed only when per-keyboard shortcuts exist and updates monitor on grant")
     func inputMonitoringNeededOnlyForPerKeyboardBindings() async {
         let externalKeyboard = KeyboardDevice(
