@@ -621,7 +621,9 @@ public final class DictationCoordinator {
                         readyNotice = "\(model.displayName) is ready."
                         readyBody = "Start dictation from the menu bar or configure a shortcut in Settings."
                     }
-                    self.showTransientNotice(readyNotice)
+                    if self.session.phase == .idle {
+                        self.showTransientNotice(readyNotice)
+                    }
                     await self.dependencies.notifications.notify(
                         UserNotificationMessage(
                             identifier: "dictate.model.setup",

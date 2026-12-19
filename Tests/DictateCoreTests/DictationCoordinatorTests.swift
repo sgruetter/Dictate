@@ -537,17 +537,17 @@ private struct CoordinatorFixture {
     }
 
     func waitUntil(
-        maxYields: Int = 200,
-        condition: @MainActor () -> Bool
+        maxYields: Int = 400,
+        condition: @MainActor () async -> Bool
     ) async -> Bool {
         for _ in 0..<maxYields {
-            if condition() {
+            if await condition() {
                 return true
             }
             await Task.yield()
             try? await Task.sleep(for: .milliseconds(1))
         }
-        return condition()
+        return await condition()
     }
 
     /// Waits until at least `expectedWaiters` timers are registered on `clock`, then advances time.
@@ -598,12 +598,7 @@ struct DictationCoordinatorTests {
         fixture.coordinator.handleShortcutEvent(.escapePressed)
         #expect(fixture.coordinator.session.phase == .idle)
 
-        for _ in 0..<50 {
-            if await fixture.audio.cancelCount >= 1 {
-                break
-            }
-            await Task.yield()
-        }
+        #expect(await fixture.waitUntil { await fixture.audio.cancelCount >= 1 })
         #expect(await fixture.inserter.insertedTexts.isEmpty)
         #expect(await fixture.audio.cancelCount >= 1)
     }
@@ -729,8 +724,13 @@ struct DictationCoordinatorTests {
 
         let recommendedID = SpeechModelCatalog.recommendedModel.id
         let startedDownload = await fixture.waitUntil {
-            fixture.coordinator.settings.selectedModelID == recommendedID
-                && (fixture.coordinator.modelStatuses[recommendedID]?.isDownloading == true)
+            guard fixture.coordinator.settings.selectedModelID == recommendedID,
+                fixture.coordinator.modelStatuses[recommendedID] == .downloading(progress: 0.5),
+                fixture.coordinator.session.phase == .idle
+            else {
+                return false
+            }
+            return await fixture.notifier.messages.count == 1
         }
         #expect(startedDownload)
         #expect(fixture.coordinator.session.phase == .idle)
@@ -742,15 +742,21 @@ struct DictationCoordinatorTests {
         // Pressing dictation again while downloading notifies progress without launching a second download.
         fixture.coordinator.startDictation()
         let secondNoticePosted = await fixture.waitUntil {
-            fixture.coordinator.transientNotice?.contains("50%") == true
+            guard fixture.coordinator.transientNotice?.contains("50%") == true else {
+                return false
+            }
+            return await fixture.notifier.messages.count == 2
         }
         #expect(secondNoticePosted)
         #expect(await fixture.speech.downloadedModelIDs == [recommendedID])
 
-        // Finish download: model preloads, posts Ready notification, and dictation works immediately.
+        // Finish download: wait until preload and Ready notification both complete before dictating.
         await fixture.speech.resumePausedDownload()
         let becameReady = await fixture.waitUntil {
-            fixture.coordinator.modelStatuses[recommendedID] == .loaded
+            guard fixture.coordinator.modelStatuses[recommendedID] == .loaded else {
+                return false
+            }
+            return await fixture.notifier.messages.last?.title.contains("Ready") == true
         }
         #expect(becameReady)
 
@@ -775,10 +781,10 @@ struct DictationCoordinatorTests {
         fixture.coordinator.startDictation()
         let recommendedID = SpeechModelCatalog.recommendedModel.id
         let failed = await fixture.waitUntil {
-            if case .failed = fixture.coordinator.modelStatuses[recommendedID] {
-                return true
+            guard case .failed = fixture.coordinator.modelStatuses[recommendedID] else {
+                return false
             }
-            return false
+            return await fixture.notifier.messages.last?.title.contains("Download Failed") == true
         }
         #expect(failed)
 
@@ -838,7 +844,12 @@ struct DictationCoordinatorTests {
 
         fixture.coordinator.startDictation()
         let requestedBoth = await fixture.waitUntil {
-            fixture.coordinator.modelStatuses[SpeechModelCatalog.recommendedModel.id] == .loaded
+            guard fixture.coordinator.modelStatuses[SpeechModelCatalog.recommendedModel.id] == .loaded else {
+                return false
+            }
+            let micRequested = await fixture.permissions.microphoneRequestCount == 1
+            let axRequested = await fixture.permissions.accessibilityRequestCount == 1
+            return micRequested && axRequested
         }
         #expect(requestedBoth)
         #expect(await fixture.permissions.microphoneRequestCount == 1)
@@ -1047,13 +1058,7 @@ struct DictationCoordinatorTests {
             )
         }
         #expect(fixture.coordinator.needsInputMonitoringPermission == true)
-        for _ in 0..<50 {
-            if await fixture.shortcuts.activeBindings.count == 2 {
-                break
-            }
-            await Task.yield()
-        }
-        #expect(await fixture.shortcuts.activeBindings.count == 2)
+        #expect(await fixture.waitUntil { await fixture.shortcuts.activeBindings.count == 2 })
 
         await fixture.coordinator.requestInputMonitoringPermission()
         #expect(await fixture.permissions.inputMonitoringRequestCount == 1)
@@ -1110,13 +1115,7 @@ struct DictationCoordinatorTests {
         #expect(fixture.coordinator.updateCapabilities.canCheckForUpdates == true)
         #expect(fixture.coordinator.updateCapabilities.automaticallyUpdates == true)
 
-        for _ in 0..<50 {
-            if await fixture.updater.probeCount == 1 {
-                break
-            }
-            await Task.yield()
-        }
-        #expect(await fixture.updater.probeCount == 1)
+        #expect(await fixture.waitUntil { await fixture.updater.probeCount == 1 })
 
         // Immediate repeat probe is suppressed by cooldown until 5 minutes elapse.
         fixture.coordinator.probeForUpdatesIfNeeded()
@@ -1125,25 +1124,13 @@ struct DictationCoordinatorTests {
 
         fixture.clock.advance(by: DictationCoordinator.updateProbeCooldown)
         fixture.coordinator.probeForUpdatesIfNeeded()
-        for _ in 0..<50 {
-            if await fixture.updater.probeCount == 2 {
-                break
-            }
-            await Task.yield()
-        }
-        #expect(await fixture.updater.probeCount == 2)
+        #expect(await fixture.waitUntil { await fixture.updater.probeCount == 2 })
 
         await fixture.updater.simulateAvailableUpdate("0.2.0")
         #expect(await fixture.waitUntil { fixture.coordinator.updateCapabilities.availableUpdateVersion == "0.2.0" })
 
         fixture.coordinator.checkForUpdates()
-        for _ in 0..<50 {
-            if await fixture.updater.checkCount == 1 {
-                break
-            }
-            await Task.yield()
-        }
-        #expect(await fixture.updater.checkCount == 1)
+        #expect(await fixture.waitUntil { await fixture.updater.checkCount == 1 })
 
         fixture.coordinator.setAutomaticallyUpdates(false)
         #expect(
