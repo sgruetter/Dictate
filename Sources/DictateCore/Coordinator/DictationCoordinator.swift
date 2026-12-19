@@ -165,8 +165,13 @@ public final class DictationCoordinator {
     public private(set) var updateCapabilities = SoftwareUpdateCapabilities()
     public private(set) var isRecordingShortcut = false
     public private(set) var isLoadingModelForTranscription = false
+    public private(set) var isInsertingTranscript = false
     public var selectedSettingsTab: SettingsTab = .general
     public private(set) var settingsPresentationRequestCount: UInt64 = 0
+
+    public var isHUDVisible: Bool {
+        (session.phase.isPillVisible && !isInsertingTranscript) || transientNotice != nil
+    }
 
     public var needsInputMonitoringPermission: Bool {
         settings.hasKeyboardSpecificShortcuts && !permissions.inputMonitoringGranted
@@ -282,6 +287,7 @@ public final class DictationCoordinator {
         preloadTask?.task.cancel()
         preloadTask = nil
         isLoadingModelForTranscription = false
+        isInsertingTranscript = false
         notifyWhenDownloadReady.removeAll()
         preloadWhenDownloadReady.removeAll()
         for entry in activeDownloads {
@@ -414,6 +420,7 @@ public final class DictationCoordinator {
         audioMeterNormalizer.reset()
         audioBands = .zero
         isLoadingModelForTranscription = false
+        isInsertingTranscript = false
         clearRetainedRetrySamples()
         cancelActiveSessionTasks()
         gestureEngine.noteSessionEndedExternally()
@@ -1002,6 +1009,7 @@ public final class DictationCoordinator {
         defer {
             if session.run == run {
                 isLoadingModelForTranscription = false
+                isInsertingTranscript = false
             }
         }
 
@@ -1043,10 +1051,17 @@ public final class DictationCoordinator {
                     recordTranscript(historyText)
                 }
                 let textToInsert = DictationTextPipeline.insertionText(processed, settings: settings)
+                // Begin dismissing the floating pill before pasting so the fade-out hands off into the inserted text.
+                isInsertingTranscript = true
+                await Task.yield()
+                guard !Task.isCancelled, session.run == run else {
+                    return
+                }
                 let outcome = await dependencies.textInserter.insert(text: textToInsert)
                 guard !Task.isCancelled, session.run == run else {
                     return
                 }
+                isInsertingTranscript = false
                 switch outcome {
                 case .pasted, .skippedEmpty:
                     break

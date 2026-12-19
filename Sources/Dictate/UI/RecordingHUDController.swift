@@ -59,6 +59,8 @@ final class RecordingHUDController {
     private var isObserving = false
     private var observationGeneration: UInt64 = 0
     private var visibilityAnimationToken: UInt64 = 0
+    private var isFadingOut = false
+    private var pendingShowTask: Task<Void, Never>?
 
     init(coordinator: DictationCoordinator) {
         self.coordinator = coordinator
@@ -136,6 +138,9 @@ final class RecordingHUDController {
         isObserving = false
         observationGeneration &+= 1
         visibilityAnimationToken &+= 1
+        pendingShowTask?.cancel()
+        pendingShowTask = nil
+        isFadingOut = false
         hoverState.isHovered = false
         panel.alphaValue = 0
         panel.orderOut(nil)
@@ -146,30 +151,40 @@ final class RecordingHUDController {
             return
         }
         let shouldShow = withObservationTracking {
-            let phase = coordinator.session.phase
-            let notice = coordinator.transientNotice
+            _ = coordinator.session.phase
+            _ = coordinator.transientNotice
             _ = coordinator.canRetryLastFailure
-            return phase.isPillVisible || notice != nil
+            return coordinator.isHUDVisible
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.observeVisibility(generation: generation)
             }
         }
 
-        // Defer layout measurement by one main-actor turn so SwiftUI finishes rendering the updated pill body.
-        Task { @MainActor [weak self] in
-            guard let self, self.isObserving, self.observationGeneration == generation else {
-                return
-            }
-            self.updatePanel(visible: shouldShow)
-        }
-    }
+        pendingShowTask?.cancel()
+        pendingShowTask = nil
 
-    private func updatePanel(visible: Bool) {
-        guard visible else {
+        if !shouldShow {
             fadeOutPanel()
             return
         }
+
+        // Defer layout measurement by one main-actor turn so SwiftUI finishes rendering the updated pill body.
+        pendingShowTask = Task { @MainActor [weak self] in
+            guard let self,
+                !Task.isCancelled,
+                self.isObserving,
+                self.observationGeneration == generation,
+                self.coordinator.isHUDVisible
+            else {
+                return
+            }
+            self.pendingShowTask = nil
+            self.showPanel()
+        }
+    }
+
+    private func showPanel() {
         if !coordinator.session.phase.isUnderway {
             hoverState.isHovered = false
         }
@@ -229,6 +244,7 @@ final class RecordingHUDController {
     }
 
     private func fadeInPanel(wasVisible: Bool) {
+        isFadingOut = false
         visibilityAnimationToken &+= 1
         let token = visibilityAnimationToken
 
@@ -265,12 +281,15 @@ final class RecordingHUDController {
     }
 
     private func fadeOutPanel() {
+        pendingShowTask?.cancel()
+        pendingShowTask = nil
         hoverState.isHovered = false
-        visibilityAnimationToken &+= 1
-        let token = visibilityAnimationToken
-        guard panel.isVisible else {
+        guard panel.isVisible, !isFadingOut else {
             return
         }
+        isFadingOut = true
+        visibilityAnimationToken &+= 1
+        let token = visibilityAnimationToken
         NSAnimationContext.runAnimationGroup(
             { context in
                 context.duration = Self.fadeDuration
@@ -282,6 +301,7 @@ final class RecordingHUDController {
                     guard let self, self.visibilityAnimationToken == token else {
                         return
                     }
+                    self.isFadingOut = false
                     self.panel.orderOut(nil)
                 }
             }

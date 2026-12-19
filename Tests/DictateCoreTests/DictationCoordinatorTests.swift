@@ -226,9 +226,17 @@ private actor FakeTextInserter: TextInserting {
     var outcome: TextInsertionOutcome = .pasted
     var insertedTexts: [String] = []
     var copiedTexts: [String] = []
+    var pauseNextInsert = false
+    var insertGate: CheckedContinuation<Void, Never>?
 
     func insert(text: String) async -> TextInsertionOutcome {
         insertedTexts.append(text)
+        if pauseNextInsert {
+            pauseNextInsert = false
+            await withCheckedContinuation { continuation in
+                insertGate = continuation
+            }
+        }
         return outcome
     }
 
@@ -238,6 +246,19 @@ private actor FakeTextInserter: TextInserting {
 
     func setOutcome(_ newOutcome: TextInsertionOutcome) {
         outcome = newOutcome
+    }
+
+    var isPausedInInsert: Bool {
+        insertGate != nil
+    }
+
+    func setPauseNextInsert(_ pause: Bool) {
+        pauseNextInsert = pause
+    }
+
+    func resumePausedInsert() {
+        insertGate?.resume()
+        insertGate = nil
     }
 }
 
@@ -1385,5 +1406,30 @@ struct DictationCoordinatorTests {
         #expect(await fixture.speech.transcribeCount == 0)
         #expect(await fixture.inserter.insertedTexts.isEmpty)
         #expect(fixture.coordinator.recentTranscripts.isEmpty)
+    }
+
+    @Test("Floating HUD starts dismissing before text insertion finishes its clipboard restore window")
+    func hudDismissesBeforeClipboardRestoreCompletes() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setPauseNextInsert(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        #expect(fixture.coordinator.isHUDVisible == true)
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+
+        // While insert() is still waiting out clipboard restoration, the HUD is already dismissed.
+        #expect(await fixture.waitUntil { await fixture.inserter.isPausedInInsert })
+        #expect(fixture.coordinator.isInsertingTranscript == true)
+        #expect(fixture.coordinator.session.phase == .stopping)
+        #expect(fixture.coordinator.isHUDVisible == false)
+
+        await fixture.inserter.resumePausedInsert()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(fixture.coordinator.isInsertingTranscript == false)
+        #expect(fixture.coordinator.isHUDVisible == false)
     }
 }
