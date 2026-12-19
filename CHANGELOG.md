@@ -4,6 +4,18 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- **Configurable transcript history**: Choose how many recent transcripts Dictate keeps—from **Off** up to **1,000** (default 10) in **Settings -> General**. Turning history **Off** discards every dictation right after pasting, clears any saved history, and hides the **Transcripts** menu.
+- **Full transcript previews**: Hover over any shortened or multi-line entry in the **Transcripts** menu to read the full text before copying.
+
+### Changed
+
+- **Cleaner menu bar and status**: The menu-bar icon now subtly dims whenever Dictate is not ready (such as during a download, model setup, or missing permissions) and stays crisp when ready. The menu-bar menu shows status only when your attention is needed, removes extra shortcut and count labels, and leaves software updates in **Settings -> About**. The Settings sidebar footer now shows a clean status indicator that jumps straight to **Models** or **Permissions** when clicked.
+- **Faster transition to pasted text**: The floating dictation pill now begins fading out as soon as transcription finishes and pasting starts, handing off smoothly into your inserted text.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
@@ -93,6 +105,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Privacy-first clipboard insertion with restoration, transient pasteboard markers, Secure Input detection, and opt-in recent transcript history.
 - Signed and double-notarized DMG packaging via GitHub Actions.
 
+[0.5.0]: https://github.com/sgruetter/dictate/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sgruetter/dictate/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sgruetter/dictate/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/sgruetter/dictate/compare/v0.2.2...v0.2.3
