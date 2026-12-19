@@ -6,9 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-19
+
 ### Changed
 
 - Hide the menu-bar update item when no update is available and show a single `Install Update` action when a new version is ready.
+- Publish GitHub Release notes directly from `CHANGELOG.md`.
 
 ## [0.2.0] - 2026-12-19
 
@@ -35,6 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Privacy-first clipboard insertion with restoration, transient pasteboard markers, Secure Input detection, and opt-in recent transcript history.
 - Signed and double-notarized DMG packaging via GitHub Actions.
 
-[Unreleased]: https://github.com/sgruetter/dictate/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/sgruetter/dictate/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/sgruetter/dictate/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sgruetter/dictate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sgruetter/dictate/releases/tag/v0.1.0
