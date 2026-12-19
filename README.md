@@ -1,67 +1,59 @@
 # Dictate
 
-Native Swift 6 macOS menu-bar dictation app powered by local Apple Silicon CoreML models (`FluidAudio` Parakeet and `WhisperKit` Whisper). Press a global shortcut, speak, and text inserts directly at your cursor across native apps, browsers, editors, and terminals. Audio never leaves your Mac.
+**Fast, private voice dictation for macOS — right at your cursor.**
 
-## Requirements
+Press a key, speak naturally, and drop clean text into any app, browser, editor, or terminal. Dictate runs 100% locally on Apple Silicon with no cloud, no account, and no subscription.
 
-- macOS 15 or newer on Apple Silicon (`arm64`)
+[**Download Latest Release**](https://github.com/sgruetter/dictate/releases/latest) · Requires macOS 15+ on Apple Silicon
 
-## Install from GitHub Releases
+---
 
-1. Download `Dictate-<version>-arm64.dmg` (and optional `.sha256`) from [GitHub Releases](https://github.com/sgruetter/dictate/releases).
-2. Verify the checksum (optional):
-   ```bash
-   shasum -a 256 -c Dictate-<version>-arm64.dmg.sha256
-   ```
-3. Open the `.dmg` and drag **Dictate.app** into **Applications**.
-4. Launch **Dictate** from Applications. A microphone icon appears in the menu bar.
+## Why Dictate
 
-## First-Time Usage
+- **Instant and 100% private.** Speech recognition runs on-device via Apple Silicon CoreML. Your voice never leaves your Mac.
+- **Works everywhere you type.** Transcribed text inserts directly at your cursor in native apps, web apps, IDEs, and terminals without wiping your clipboard.
+- **Zero-friction setup.** Open Dictate, press your shortcut, and it automatically downloads the default local speech model and notifies you the moment it is ready.
+- **One shortcut, two ways to speak.** Default **Auto** mode adapts to how you press: tap once for hands-free dictation, or hold to speak and release to paste. Prefer one style? Switch to **Hold** or **Toggle**, and press **Escape** anytime to cancel.
+- **Multi-keyboard support.** Use different shortcuts on different keyboards. Bind dedicated keys (including single modifiers, key combos, or bare function keys like `F1`–`F20`) to your built-in MacBook keyboard and each external or mechanical keyboard, with default fallback shortcuts for any other keyboard.
+- **Clean output, not raw speech.** Strip filler words automatically and add custom vocabulary so names, brands, and technical terms always come out spelled your way.
+- **Choose the model that fits.** Starts with fast **Parakeet TDT v3** (25 European languages, automatic detection), with one-click switching to **Parakeet TDT v2** (English) or **Whisper** models (99 languages).
+- **Native and quiet.** Built in Swift 6 as a lightweight menu-bar app with a floating HUD that never steals focus, automatic idle memory unloading, and quiet automatic updates.
 
-1. Click the menu-bar microphone icon and select **Start Dictation** (macOS blocks global hotkeys until Accessibility permission is granted once).
-2. Allow **Microphone** and **Accessibility** permissions when prompted.
-3. If no local speech model is installed yet, Dictate automatically downloads and preloads **Parakeet TDT v3** (25 European languages) from Hugging Face, posts a native macOS notification while downloading, and notifies you again once dictation is ready.
-4. Press the global shortcut (default: **Right Option**) in any text field or terminal:
-   - **Auto mode (default)**: Tap once to start hands-free dictation and tap again to stop, or hold while speaking and release to paste.
-   - **Hold mode**: Hold to speak, release to transcribe and paste.
-   - **Toggle mode**: Press to start, press again to stop.
-   - Press **Escape** to cancel without inserting text.
-5. Open **Settings -> Models** to switch to **Parakeet TDT v2** (English) or **Whisper** models (99 languages with explicit language selection).
+---
 
-## Privacy
+## Getting Started
 
-- All audio capture and speech recognition run locally on Apple Silicon CoreML. Audio never leaves your Mac.
-- Network requests occur only when downloading open-source model weights from Hugging Face into `~/Library/Application Support/Dictate/Models`.
-- Pasting uses transient pasteboard markers, skips concealed password-manager clipboard items, and refuses to paste while macOS Secure Input is active.
-- The last 10 transcripts stay in memory only unless you enable **Save recent transcripts across restarts** in Settings (`0600` owner-only file, deleted immediately when disabled or cleared).
+1. Download `Dictate-<version>-arm64.dmg` from [GitHub Releases](https://github.com/sgruetter/dictate/releases/latest).
+2. Open the disk image and drag **Dictate.app** into **Applications**.
+3. Launch **Dictate** — a microphone icon appears in your menu bar.
+4. Click the menu-bar icon and select **Start Dictation** (or press **Right Option**), then grant **Microphone** and **Accessibility** access when prompted.
+
+Dictate automatically downloads and prepares **Parakeet TDT v3** on first use. After that, press your shortcut anywhere and start talking.
+
+> Want separate keys for an external keyboard? Open **Settings -> General -> Shortcuts** and add rules under **Per-Keyboard Shortcuts**. macOS Input Monitoring is requested only when you add keyboard-specific shortcuts.
+
+---
+
+## Privacy by Design
+
+- **Local transcription only.** All audio capture and speech-to-text inference run on your Mac.
+- **Minimal network access.** Dictate connects online only to download open-source speech models from Hugging Face (stored locally in `~/Library/Application Support/Dictate/Models`) and to check GitHub Releases for app updates (which you can turn off in Settings).
+- **Clipboard and password safety.** Pasting restores your previous clipboard, marks temporary writes as transient for clipboard managers, skips concealed password-manager items, and refuses to paste during macOS Secure Input.
+- **Ephemeral history.** The last 10 transcripts stay in memory only unless you opt in to saving them locally (`0600` owner-only permissions, wiped immediately when turned off or cleared).
+
+---
 
 ## Build from Source
 
-Requires Xcode with Swift 6.2 or newer (no Homebrew tools required):
+Requires macOS 15+ on Apple Silicon and Xcode with Swift 6.2 or newer:
 
 ```bash
-# Verify formatting, strict lint, tests, and debug build
-make check
-
-# Build, sign, and install to /Applications/Dictate.app
-make install
-
-# Build a versioned DMG and SHA-256 checksum
-make dmg
+make check    # Format check, strict lint, unit tests, and debug build
+make install  # Build, sign, and install to /Applications/Dictate.app
+make dmg      # Build a versioned .dmg and SHA-256 checksum
 ```
 
-See [docs/SIGNING-AND-RELEASE.md](docs/SIGNING-AND-RELEASE.md) for automated GitHub Actions tag releases (`v*`), Apple Developer ID signing, and notarization setup.
-
-## Commands
-
-- `make check` — verify formatting, run strict `swift-format` lint, run unit tests, and build
-- `make format` — format all Swift files with `.swift-format`
-- `make test` — run headless `DictateCoreTests`
-- `make bundle` — assemble and sign `dist/Dictate.app`
-- `make install` — assemble, sign, and install `/Applications/Dictate.app`
-- `make dmg` — build `dist/Dictate-<version>-arm64.dmg` and `.sha256`
-- `make release-github` — locally build, sign, notarize, tag, and publish a GitHub Release (`VERSION=v0.1.0 NOTARY_PROFILE=...`)
-- `make clean` — remove build artifacts and `dist/`
+For architecture details, release signing, and notarization, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SIGNING-AND-RELEASE.md](docs/SIGNING-AND-RELEASE.md).
 
 ## License
 
