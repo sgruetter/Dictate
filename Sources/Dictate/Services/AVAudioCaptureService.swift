@@ -239,13 +239,19 @@ private final class AudioCaptureSession {
     ) {
         self.audioUnit = audioUnit
         self.context = context
-        let levelBuffer = context.latestLevel
-        self.levelPollTask = Task {
+        self.levelPollTask = Self.makeLevelPollTask(levelBuffer: context.latestLevel, onLevel: onLevel)
+    }
+
+    private static func makeLevelPollTask(
+        levelBuffer: LatestLevelBuffer,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) -> Task<Void, Never> {
+        Task {
             while !Task.isCancelled {
                 if let level = levelBuffer.take() {
                     onLevel(level)
                 }
-                try? await Task.sleep(for: Self.levelPollInterval)
+                try? await Task.sleep(for: levelPollInterval)
             }
         }
     }
