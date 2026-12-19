@@ -2,14 +2,69 @@ import AppKit
 import DictateCore
 import SwiftUI
 
+private enum MenuStatusTone {
+    case ready
+    case active
+    case working
+    case warning
+    case error
+    case inactive
+
+    var color: NSColor {
+        switch self {
+        case .ready:
+            return .systemGreen
+        case .active:
+            return .systemRed
+        case .working:
+            return .systemBlue
+        case .warning:
+            return .systemOrange
+        case .error:
+            return .systemRed
+        case .inactive:
+            return .secondaryLabelColor
+        }
+    }
+}
+
+@MainActor
+private enum MenuStatusDotCache {
+    private static var images: [MenuStatusTone: NSImage] = [:]
+
+    static func image(for tone: MenuStatusTone) -> NSImage {
+        if let cached = images[tone] {
+            return cached
+        }
+        let color = tone.color
+        let dotImage = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+            let diameter: CGFloat = 8
+            let dotRect = NSRect(
+                x: (rect.width - diameter) / 2,
+                y: (rect.height - diameter) / 2,
+                width: diameter,
+                height: diameter
+            )
+            color.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
+        }
+        dotImage.isTemplate = false
+        images[tone] = dotImage
+        return dotImage
+    }
+}
+
 struct MenuBarView: View {
     let coordinator: DictationCoordinator
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(statusLine)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Label {
+                Text(statusLine)
+            } icon: {
+                Image(nsImage: MenuStatusDotCache.image(for: statusTone))
+            }
 
             if coordinator.hasMissingPermissions {
                 Button("Grant Missing Permissions...") {
@@ -42,14 +97,9 @@ struct MenuBarView: View {
                 }
             }
 
-            Button("Copy Last Transcript") {
-                coordinator.copyLastTranscript()
-            }
-            .disabled(coordinator.lastTranscript == nil)
-
-            Menu(recentTranscriptsTitle) {
+            Menu(transcriptsTitle) {
                 if coordinator.recentTranscripts.isEmpty {
-                    Text("No recent transcripts")
+                    Text("No transcripts")
                 } else {
                     ForEach(coordinator.recentTranscripts) { entry in
                         Button(entry.menuPreview()) {
@@ -59,27 +109,13 @@ struct MenuBarView: View {
 
                     Divider()
 
-                    Button("Clear Recent Transcripts") {
+                    Button("Clear Transcripts") {
                         coordinator.clearRecentTranscripts()
                     }
                 }
             }
 
             Divider()
-
-            Menu("Shortcut Mode (\(coordinator.settings.shortcutMode.displayName))") {
-                ForEach(ShortcutTriggerMode.allCases, id: \.self) { mode in
-                    Button {
-                        coordinator.updateSettings { $0.shortcutMode = mode }
-                    } label: {
-                        if coordinator.settings.shortcutMode == mode {
-                            Label(mode.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(mode.displayName)
-                        }
-                    }
-                }
-            }
 
             Button("Settings...") {
                 coordinator.requestOpenSettings()
@@ -92,6 +128,26 @@ struct MenuBarView: View {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q", modifiers: .command)
+        }
+    }
+
+    private var statusTone: MenuStatusTone {
+        switch coordinator.session.phase {
+        case .idle:
+            let modelStatus = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
+            if modelStatus.isDownloading {
+                return .working
+            }
+            if coordinator.hasMissingPermissions {
+                return .warning
+            }
+            return modelStatus.isReadyLocally ? .ready : .inactive
+        case .starting, .listening:
+            return .active
+        case .stopping:
+            return .working
+        case .error:
+            return .error
         }
     }
 
@@ -127,9 +183,9 @@ struct MenuBarView: View {
         }
     }
 
-    private var recentTranscriptsTitle: String {
+    private var transcriptsTitle: String {
         let count = coordinator.recentTranscripts.count
-        return count == 0 ? "Recent Transcripts" : "Recent Transcripts (\(count))"
+        return count == 0 ? "Transcripts" : "Transcripts (\(count))"
     }
 
     private var primaryActionTitle: String {

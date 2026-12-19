@@ -4,6 +4,12 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-19
+
+### Changed
+
+- Simplified the menu-bar menu by removing `Shortcut Mode` and `Copy Last Transcript`, renaming `Recent Transcripts` to `Transcripts`, and adding a colored status indicator dot matching Settings.
+
 ## [0.2.1] - 2026-12-19
 
 ### Changed
@@ -36,6 +42,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Privacy-first clipboard insertion with restoration, transient pasteboard markers, Secure Input detection, and opt-in recent transcript history.
 - Signed and double-notarized DMG packaging via GitHub Actions.
 
+[0.2.2]: https://github.com/sgruetter/dictate/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/sgruetter/dictate/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sgruetter/dictate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sgruetter/dictate/releases/tag/v0.1.0
