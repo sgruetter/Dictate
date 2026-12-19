@@ -93,6 +93,8 @@ private final class AudioRenderContext {
     let channelCount: Int
     let accumulator: SampleAccumulator
     let latestLevel: LatestLevelBuffer
+    // Stores the single source buffer for `AVAudioConverterInputBlock` so `@Sendable` SDK annotations compile cleanly.
+    let pendingInput = OSAllocatedUnfairLock<AVAudioPCMBuffer?>(uncheckedState: nil)
 
     init(
         audioUnit: AudioComponentInstance,
@@ -165,15 +167,20 @@ private final class AudioRenderContext {
 
         outputBuffer.frameLength = 0
         var conversionError: NSError?
-        var providedInput = false
+        let inputLock = pendingInput
+        inputLock.withLockUnchecked { $0 = sourceBuffer }
+        defer { inputLock.withLockUnchecked { $0 = nil } }
         let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-            if providedInput {
+            let nextBuffer = inputLock.withLockUnchecked { stored -> AVAudioPCMBuffer? in
+                defer { stored = nil }
+                return stored
+            }
+            guard let nextBuffer else {
                 outStatus.pointee = .noDataNow
                 return nil
             }
-            providedInput = true
             outStatus.pointee = .haveData
-            return sourceBuffer
+            return nextBuffer
         }
         guard status != .error, conversionError == nil else {
             converter.reset()
