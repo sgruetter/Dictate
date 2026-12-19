@@ -1,10 +1,21 @@
-# Dictate
+<div align="center">
+  <img src="docs/assets/app-icon.png" alt="Dictate app icon" width="112" height="112" />
 
-**Fast, private voice dictation for macOS — right at your cursor.**
+  <h1>Dictate</h1>
 
-Press a key, speak naturally, and drop clean text into any app, browser, editor, or terminal. Dictate runs 100% locally on Apple Silicon with no cloud, no account, and no subscription.
+  <p><strong>Fast, private voice dictation for macOS — right at your cursor.</strong></p>
 
-[**Download Latest Release**](https://github.com/sgruetter/dictate/releases/latest) · Requires macOS 15+ on Apple Silicon
+  <p>
+    Press a key, speak naturally, and drop clean text into any app, browser, editor, or terminal.<br />
+    100% local on Apple Silicon — no cloud, no account, and no subscription.
+  </p>
+
+  <p>
+    <a href="https://github.com/sgruetter/dictate/releases/latest"><strong>Download Latest Release</strong></a>
+    &nbsp;·&nbsp;
+    Requires macOS 15+ on Apple Silicon
+  </p>
+</div>
 
 ---
 
