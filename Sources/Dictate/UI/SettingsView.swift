@@ -49,10 +49,12 @@ struct SettingsView: View {
         .frame(minWidth: 700, minHeight: 500)
         .task {
             await coordinator.refreshEnvironment()
+            coordinator.probeForUpdatesIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task {
                 await coordinator.refreshEnvironment()
+                coordinator.probeForUpdatesIfNeeded()
             }
         }
     }
@@ -497,6 +499,69 @@ private struct GeneralSettingsTab: View {
                     .foregroundStyle(.secondary)
                 }
             }
+
+            Section("Updates") {
+                if let availableVersion = coordinator.updateCapabilities.availableUpdateVersion {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(Color.accentColor)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Dictate v\(availableVersion) is available")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Install and relaunch Dictate.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button("Install Update…") {
+                            coordinator.checkForUpdates()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(
+                        Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
+                    )
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dictate \(appVersionSummary)")
+                            .font(.subheadline.weight(.medium))
+                        if let updateStatusSubtitle {
+                            Text(updateStatusSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("Check for Updates…") {
+                        coordinator.checkForUpdates()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!coordinator.updateCapabilities.canCheckForUpdates)
+                }
+
+                if coordinator.updateCapabilities.isConfigured {
+                    Toggle(
+                        "Automatically install updates",
+                        isOn: Binding(
+                            get: { coordinator.updateCapabilities.automaticallyUpdates },
+                            set: { coordinator.setAutomaticallyUpdates($0) }
+                        )
+                    )
+                }
+            }
         }
         .formStyle(.grouped)
         .onDisappear {
@@ -505,6 +570,24 @@ private struct GeneralSettingsTab: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             stopRecording()
         }
+    }
+
+    private var appVersionSummary: String {
+        let shortVersion =
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        return "v\(shortVersion) (\(buildNumber))"
+    }
+
+    private var updateStatusSubtitle: String? {
+        guard coordinator.updateCapabilities.isConfigured else {
+            return "Updates are unavailable in this build."
+        }
+        if let lastCheckDate = coordinator.updateCapabilities.lastCheckDate {
+            let formatted = lastCheckDate.formatted(.relative(presentation: .named))
+            return "Last checked \(formatted)."
+        }
+        return nil
     }
 
     private func keyboardMenuTitle(_ keyboard: KeyboardDevice) -> String {

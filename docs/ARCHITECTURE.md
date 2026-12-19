@@ -55,3 +55,4 @@
    - Runs as a menu bar agent (`LSUIElement = true`) with no Dock icon.
    - Displays a borderless, floating, non-activating `NSPanel` (`canJoinAllSpaces`, `fullScreenAuxiliary`) backed by `NSGlassEffectView` on macOS 26+ (with `.ultraThinMaterial` fallback on macOS 15) centered near the bottom of the active screen during non-idle phases so focus never leaves the target editor or terminal.
    - Presents Settings in a resizable `NavigationSplitView` window managed by `SettingsWindowController`, opening and focusing the `Permissions` pane automatically when dictation starts with missing Microphone or Accessibility permissions.
+   - Integrates Sparkle 2 behind the `SoftwareUpdating` protocol (`SparkleSoftwareUpdater`) for manual and scheduled signed updates from GitHub Releases (`appcast.xml`) once `SUPublicEDKey` is configured in `Config/Info.plist`.

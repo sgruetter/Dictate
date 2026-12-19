@@ -33,6 +33,10 @@ let package = Package(
             url: "https://github.com/argmaxinc/argmax-oss-swift.git",
             from: "1.1.1"
         ),
+        .package(
+            url: "https://github.com/sparkle-project/Sparkle",
+            from: "2.11.0"
+        ),
     ],
     targets: [
         .target(
@@ -45,6 +49,7 @@ let package = Package(
                 "DictateCore",
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "WhisperKit", package: "argmax-oss-swift"),
+                .product(name: "Sparkle", package: "Sparkle"),
             ],
             swiftSettings: projectSwiftSettings
         ),

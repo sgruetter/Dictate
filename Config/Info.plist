@@ -19,7 +19,7 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSApplicationCategoryType</key>
@@ -38,5 +38,15 @@
     <string>Copyright © 2026 René Bernhardsgrütter. MIT License.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Dictate records your microphone locally to transcribe speech at your cursor. Audio never leaves this Mac.</string>
+    <key>SUAutomaticallyUpdate</key>
+    <true/>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUFeedURL</key>
+    <string>https://github.com/sgruetter/dictate/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>98UIZFc9lElmTL9h5k4gqeleMiagWFrURLm0wDy5Q44=</string>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
 </dict>
 </plist>

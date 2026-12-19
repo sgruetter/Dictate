@@ -22,7 +22,8 @@ final class AppRuntime {
             soundPlayer: SystemSoundPlayer(),
             permissions: MacOSPermissionService(),
             launchAtLogin: LaunchAtLoginService(),
-            notifications: MacOSUserNotificationService()
+            notifications: MacOSUserNotificationService(),
+            softwareUpdater: SparkleSoftwareUpdater()
         )
         let coordinator = DictationCoordinator(dependencies: dependencies)
         self.coordinator = coordinator

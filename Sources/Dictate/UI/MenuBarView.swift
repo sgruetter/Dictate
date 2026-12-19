@@ -17,6 +17,12 @@ struct MenuBarView: View {
                 }
             }
 
+            if let availableVersion = coordinator.updateCapabilities.availableUpdateVersion {
+                Button("Install Update (v\(availableVersion))…") {
+                    coordinator.checkForUpdates()
+                }
+            }
+
             Divider()
 
             Button(primaryActionTitle) {
@@ -75,6 +81,11 @@ struct MenuBarView: View {
                 }
             }
 
+            Button(updateMenuTitle) {
+                coordinator.checkForUpdates()
+            }
+            .disabled(!coordinator.updateCapabilities.canCheckForUpdates)
+
             Button("Settings...") {
                 coordinator.requestOpenSettings()
             }
@@ -132,5 +143,12 @@ struct MenuBarView: View {
             return baseTitle
         }
         return "\(baseTitle) (\(shortcutLabel))"
+    }
+
+    private var updateMenuTitle: String {
+        if let availableVersion = coordinator.updateCapabilities.availableUpdateVersion {
+            return "Update Available (v\(availableVersion))…"
+        }
+        return "Check for Updates…"
     }
 }

@@ -12,6 +12,7 @@ public struct DictationCoordinatorDependencies: Sendable {
     public let permissions: any PermissionChecking
     public let launchAtLogin: any LaunchAtLoginManaging
     public let notifications: any UserNotifying
+    public let softwareUpdater: any SoftwareUpdating
     public let clock: any DictationClock
 
     public init(
@@ -25,6 +26,7 @@ public struct DictationCoordinatorDependencies: Sendable {
         permissions: any PermissionChecking,
         launchAtLogin: any LaunchAtLoginManaging,
         notifications: any UserNotifying = NoOpUserNotifier(),
+        softwareUpdater: any SoftwareUpdating = NoOpSoftwareUpdater(),
         clock: any DictationClock = SystemDictationClock()
     ) {
         self.settingsStore = settingsStore
@@ -37,6 +39,7 @@ public struct DictationCoordinatorDependencies: Sendable {
         self.permissions = permissions
         self.launchAtLogin = launchAtLogin
         self.notifications = notifications
+        self.softwareUpdater = softwareUpdater
         self.clock = clock
     }
 }
@@ -128,6 +131,7 @@ private struct TrackedDownload {
 @Observable
 public final class DictationCoordinator {
     public static let maxRecentTranscripts = RecentTranscript.maxHistoryCount
+    public static let updateProbeCooldown: Duration = .seconds(300)
 
     public private(set) var settings: DictationSettings
     public private(set) var session: DictationSessionState = .initial
@@ -138,6 +142,7 @@ public final class DictationCoordinator {
     public private(set) var availableMicrophones: [AudioInputDevice] = []
     public private(set) var availableKeyboards: [KeyboardDevice] = []
     public private(set) var permissions: PermissionSnapshot = .unknown
+    public private(set) var updateCapabilities = SoftwareUpdateCapabilities()
     public private(set) var isRecordingShortcut = false
     public var selectedSettingsTab: SettingsTab = .general
     public private(set) var settingsPresentationRequestCount: UInt64 = 0
@@ -177,6 +182,7 @@ public final class DictationCoordinator {
     private var notifyWhenDownloadReady: Set<String> = []
     private var preloadWhenDownloadReady: Set<String> = []
     private var hasPromptedAccessibilityThisSession = false
+    private var lastUpdateProbeTimestamp: Duration?
 
     public init(
         dependencies: DictationCoordinatorDependencies,
@@ -208,6 +214,11 @@ public final class DictationCoordinator {
     }
 
     public func bootstrap() async {
+        await dependencies.softwareUpdater.start { [weak self] capabilities in
+            Task { @MainActor [weak self] in
+                self?.updateCapabilities = capabilities
+            }
+        }
         await refreshEnvironment()
         let isLaunchEnabled = await dependencies.launchAtLogin.isEnabled()
         if settings.launchAtLogin != isLaunchEnabled {
@@ -218,6 +229,7 @@ public final class DictationCoordinator {
                 self?.handleShortcutEvent(event)
             }
         }
+        probeForUpdatesIfNeeded()
     }
 
     public func shutdown() async {
@@ -240,6 +252,7 @@ public final class DictationCoordinator {
     public func refreshEnvironment() async {
         let previousInputMonitoring = permissions.inputMonitoringGranted
         permissions = await dependencies.permissions.currentPermissions()
+        updateCapabilities = await dependencies.softwareUpdater.capabilities()
         availableMicrophones = await dependencies.audioCapture.availableInputDevices()
         availableKeyboards = await dependencies.shortcutMonitor.availableKeyboards()
         if permissions.inputMonitoringGranted != previousInputMonitoring {
@@ -447,6 +460,46 @@ public final class DictationCoordinator {
 
     public func openInputMonitoringSettings() async {
         await dependencies.permissions.openInputMonitoringSettings()
+    }
+
+    public func checkForUpdates() {
+        Task { [weak self] in
+            guard let self else {
+                return
+            }
+            await self.dependencies.softwareUpdater.checkForUpdates()
+            self.updateCapabilities = await self.dependencies.softwareUpdater.capabilities()
+        }
+    }
+
+    public func probeForUpdatesIfNeeded() {
+        guard updateCapabilities.isConfigured, updateCapabilities.automaticallyUpdates else {
+            return
+        }
+        let now = dependencies.clock.now()
+        if let lastProbe = lastUpdateProbeTimestamp, (now - lastProbe) < Self.updateProbeCooldown {
+            return
+        }
+        lastUpdateProbeTimestamp = now
+        Task { [weak self] in
+            guard let self else {
+                return
+            }
+            await self.dependencies.softwareUpdater.probeForUpdatesInBackground()
+        }
+    }
+
+    public func setAutomaticallyUpdates(_ enabled: Bool) {
+        Task { [weak self] in
+            guard let self else {
+                return
+            }
+            await self.dependencies.softwareUpdater.setAutomaticallyUpdates(enabled)
+            self.updateCapabilities = await self.dependencies.softwareUpdater.capabilities()
+            if enabled {
+                self.probeForUpdatesIfNeeded()
+            }
+        }
     }
 
     public func updateSettings(_ mutate: (inout DictationSettings) -> Void) {

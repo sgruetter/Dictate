@@ -56,9 +56,6 @@ final class RecordingHUDController {
             glassView.autoresizingMask = [.width, .height]
             glassView.style = .regular
             glassView.cornerRadius = 24
-            if #available(macOS 27.0, *) {
-                glassView.effectIsInteractive = true
-            }
             glassView.contentView = hostingView
 
             let rootContainer = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 48))

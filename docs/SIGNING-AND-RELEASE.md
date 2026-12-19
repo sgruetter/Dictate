@@ -14,6 +14,20 @@ Configure these repository secrets under **Settings -> Secrets and variables -> 
 - `APPLE_API_KEY_ID`: App Store Connect API Key ID.
 - `APPLE_API_ISSUER_ID`: App Store Connect Issuer UUID.
 - `DEVELOPER_ID_IDENTITY` (optional): Exact certificate Common Name if multiple Developer ID certificates exist in the `.p12`.
+- `SPARKLE_PRIVATE_KEY`: EdDSA (`ed25519`) private key for signing Sparkle `appcast.xml` releases.
+
+### One-Time Sparkle Key Setup
+
+Sparkle 2 verifies every release archive with an EdDSA signature in addition to Apple Developer ID code signing. Generate one key pair locally using Sparkle's bundled tool:
+
+```bash
+swift package resolve
+.build/artifacts/sparkle/Sparkle/bin/generate_keys
+```
+
+1. Copy the printed public key into `SUPublicEDKey` in `Config/Info.plist` and commit that public key.
+2. Export the private key once (`generate_keys -x /tmp/sparkle-private-key`), add its contents to the `SPARKLE_PRIVATE_KEY` GitHub Actions repository secret, and immediately delete the temporary file (`rm -f /tmp/sparkle-private-key`). Never commit the private key.
+3. On every `v*` release, `scripts/generate-appcast.sh` signs the notarized DMG and uploads `appcast.xml` alongside the DMG so `Dictate` discovers updates from `https://github.com/sgruetter/dictate/releases/latest/download/appcast.xml`.
 
 ## Local Install
 

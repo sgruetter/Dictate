@@ -76,3 +76,53 @@ public struct NoOpUserNotifier: UserNotifying, Sendable {
         _ = message
     }
 }
+
+public struct SoftwareUpdateCapabilities: Equatable, Sendable {
+    public let isConfigured: Bool
+    public let canCheckForUpdates: Bool
+    public let automaticallyUpdates: Bool
+    public let availableUpdateVersion: String?
+    public let lastCheckDate: Date?
+
+    public init(
+        isConfigured: Bool = false,
+        canCheckForUpdates: Bool = false,
+        automaticallyUpdates: Bool = true,
+        availableUpdateVersion: String? = nil,
+        lastCheckDate: Date? = nil
+    ) {
+        self.isConfigured = isConfigured
+        self.canCheckForUpdates = canCheckForUpdates
+        self.automaticallyUpdates = automaticallyUpdates
+        self.availableUpdateVersion = availableUpdateVersion
+        self.lastCheckDate = lastCheckDate
+    }
+}
+
+public protocol SoftwareUpdating: Sendable {
+    func start(onStateChange: @escaping @Sendable (SoftwareUpdateCapabilities) -> Void) async
+    func capabilities() async -> SoftwareUpdateCapabilities
+    func checkForUpdates() async
+    func probeForUpdatesInBackground() async
+    func setAutomaticallyUpdates(_ enabled: Bool) async
+}
+
+public struct NoOpSoftwareUpdater: SoftwareUpdating, Sendable {
+    public init() {}
+
+    public func start(onStateChange: @escaping @Sendable (SoftwareUpdateCapabilities) -> Void) async {
+        _ = onStateChange
+    }
+
+    public func capabilities() async -> SoftwareUpdateCapabilities {
+        SoftwareUpdateCapabilities()
+    }
+
+    public func checkForUpdates() async {}
+
+    public func probeForUpdatesInBackground() async {}
+
+    public func setAutomaticallyUpdates(_ enabled: Bool) async {
+        _ = enabled
+    }
+}

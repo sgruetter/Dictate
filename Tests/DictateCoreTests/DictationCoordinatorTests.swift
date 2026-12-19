@@ -344,6 +344,56 @@ private actor FakeNotifier: UserNotifying {
     }
 }
 
+private actor FakeSoftwareUpdater: SoftwareUpdating {
+    var currentCapabilities = SoftwareUpdateCapabilities(
+        isConfigured: true,
+        canCheckForUpdates: true,
+        automaticallyUpdates: true
+    )
+    var checkCount = 0
+    var probeCount = 0
+    private var onStateChange: (@Sendable (SoftwareUpdateCapabilities) -> Void)?
+
+    func start(onStateChange: @escaping @Sendable (SoftwareUpdateCapabilities) -> Void) async {
+        self.onStateChange = onStateChange
+        onStateChange(currentCapabilities)
+    }
+
+    func capabilities() async -> SoftwareUpdateCapabilities {
+        currentCapabilities
+    }
+
+    func checkForUpdates() async {
+        checkCount += 1
+    }
+
+    func probeForUpdatesInBackground() async {
+        probeCount += 1
+    }
+
+    func setAutomaticallyUpdates(_ enabled: Bool) async {
+        currentCapabilities = SoftwareUpdateCapabilities(
+            isConfigured: currentCapabilities.isConfigured,
+            canCheckForUpdates: currentCapabilities.canCheckForUpdates,
+            automaticallyUpdates: enabled,
+            availableUpdateVersion: enabled ? currentCapabilities.availableUpdateVersion : nil,
+            lastCheckDate: currentCapabilities.lastCheckDate
+        )
+        onStateChange?(currentCapabilities)
+    }
+
+    func simulateAvailableUpdate(_ version: String?) {
+        currentCapabilities = SoftwareUpdateCapabilities(
+            isConfigured: currentCapabilities.isConfigured,
+            canCheckForUpdates: currentCapabilities.canCheckForUpdates,
+            automaticallyUpdates: currentCapabilities.automaticallyUpdates,
+            availableUpdateVersion: version,
+            lastCheckDate: currentCapabilities.lastCheckDate
+        )
+        onStateChange?(currentCapabilities)
+    }
+}
+
 /// Deterministic test clock whose sleeps advance only when `advance(by:)` is called.
 private final class ManualClock: DictationClock, Sendable {
     private struct Waiter: Sendable {
@@ -431,6 +481,7 @@ private struct CoordinatorFixture {
     let sounds: FakeSoundPlayer
     let permissions: FakePermissions
     let notifier: FakeNotifier
+    let updater: FakeSoftwareUpdater
     let clock: ManualClock
 
     init(
@@ -454,6 +505,7 @@ private struct CoordinatorFixture {
         let permissions = FakePermissions()
         let launchAtLogin = FakeLaunchAtLogin()
         let notifier = FakeNotifier()
+        let updater = FakeSoftwareUpdater()
         let clock = ManualClock()
 
         let dependencies = DictationCoordinatorDependencies(
@@ -467,6 +519,7 @@ private struct CoordinatorFixture {
             permissions: permissions,
             launchAtLogin: launchAtLogin,
             notifications: notifier,
+            softwareUpdater: updater,
             clock: clock
         )
 
@@ -478,6 +531,7 @@ private struct CoordinatorFixture {
         self.sounds = sounds
         self.permissions = permissions
         self.notifier = notifier
+        self.updater = updater
         self.clock = clock
         self.coordinator = DictationCoordinator(dependencies: dependencies, timing: timing)
     }
@@ -1045,5 +1099,63 @@ struct DictationCoordinatorTests {
         #expect(await missingAXFixture.waitUntil { missingAXFixture.coordinator.settingsPresentationRequestCount == 1 })
         #expect(missingAXFixture.coordinator.selectedSettingsTab == .permissions)
         missingAXFixture.coordinator.cancelDictation()
+    }
+
+    @Test("Software updater probes quietly with cooldown, publishes available versions, and toggles auto-updates")
+    func softwareUpdaterLifecycle() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.coordinator.bootstrap()
+
+        #expect(fixture.coordinator.updateCapabilities.isConfigured == true)
+        #expect(fixture.coordinator.updateCapabilities.canCheckForUpdates == true)
+        #expect(fixture.coordinator.updateCapabilities.automaticallyUpdates == true)
+
+        for _ in 0..<50 {
+            if await fixture.updater.probeCount == 1 {
+                break
+            }
+            await Task.yield()
+        }
+        #expect(await fixture.updater.probeCount == 1)
+
+        // Immediate repeat probe is suppressed by cooldown until 5 minutes elapse.
+        fixture.coordinator.probeForUpdatesIfNeeded()
+        await Task.yield()
+        #expect(await fixture.updater.probeCount == 1)
+
+        fixture.clock.advance(by: DictationCoordinator.updateProbeCooldown)
+        fixture.coordinator.probeForUpdatesIfNeeded()
+        for _ in 0..<50 {
+            if await fixture.updater.probeCount == 2 {
+                break
+            }
+            await Task.yield()
+        }
+        #expect(await fixture.updater.probeCount == 2)
+
+        await fixture.updater.simulateAvailableUpdate("0.2.0")
+        #expect(await fixture.waitUntil { fixture.coordinator.updateCapabilities.availableUpdateVersion == "0.2.0" })
+
+        fixture.coordinator.checkForUpdates()
+        for _ in 0..<50 {
+            if await fixture.updater.checkCount == 1 {
+                break
+            }
+            await Task.yield()
+        }
+        #expect(await fixture.updater.checkCount == 1)
+
+        fixture.coordinator.setAutomaticallyUpdates(false)
+        #expect(
+            await fixture.waitUntil {
+                !fixture.coordinator.updateCapabilities.automaticallyUpdates
+                    && fixture.coordinator.updateCapabilities.availableUpdateVersion == nil
+            }
+        )
+
+        fixture.clock.advance(by: DictationCoordinator.updateProbeCooldown)
+        fixture.coordinator.probeForUpdatesIfNeeded()
+        await Task.yield()
+        #expect(await fixture.updater.probeCount == 2)
     }
 }

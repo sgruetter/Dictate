@@ -46,6 +46,14 @@ APP_VERSION="$CLEAN_VERSION" REQUIRE_DEVELOPER_ID=1 "$ROOT_DIR/scripts/package-d
 
 DMG_PATH="$ROOT_DIR/dist/Dictate-${CLEAN_VERSION}-arm64.dmg"
 SHA256_PATH="${DMG_PATH}.sha256"
+APPCAST_PATH="$ROOT_DIR/dist/appcast.xml"
+
+RELEASE_FILES=("$DMG_PATH" "$SHA256_PATH")
+PUBLIC_KEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$ROOT_DIR/dist/Dictate.app/Contents/Info.plist" 2>/dev/null || true)"
+if [[ -n "$PUBLIC_KEY" || -n "${SPARKLE_PRIVATE_KEY:-}" ]]; then
+    TAG_NAME="$TAG_NAME" "$ROOT_DIR/scripts/generate-appcast.sh"
+    RELEASE_FILES+=("$APPCAST_PATH")
+fi
 
 if ! git -C "$ROOT_DIR" rev-parse "$TAG_NAME" >/dev/null 2>&1; then
     git -C "$ROOT_DIR" tag -a "$TAG_NAME" -m "Release $TAG_NAME"
@@ -54,8 +62,7 @@ git -C "$ROOT_DIR" push origin "$TAG_NAME"
 
 echo "Publishing GitHub Release $TAG_NAME..."
 gh release create "$TAG_NAME" \
-    "$DMG_PATH" \
-    "$SHA256_PATH" \
+    "${RELEASE_FILES[@]}" \
     --title "Dictate $TAG_NAME" \
     --generate-notes
 
