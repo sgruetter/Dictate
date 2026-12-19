@@ -30,9 +30,19 @@ if [[ ! -f "$CHANGELOG" ]]; then
     exit 1
 fi
 
-if ! grep -qE '^## \[Unreleased\]$' "$CHANGELOG"; then
-    echo "CHANGELOG.md must contain a '## [Unreleased]' heading." >&2
-    exit 1
+if grep -qE '^## \[Unreleased\]$' "$CHANGELOG"; then
+    UNRELEASED_SECTION="$(
+        awk '
+            BEGIN { in_section = 0 }
+            $0 == "## [Unreleased]" { in_section = 1; next }
+            in_section && ($0 ~ /^## \[/ || $0 ~ /^\[[^]]+\]:[[:space:]]/) { exit }
+            in_section { print }
+        ' "$CHANGELOG"
+    )"
+    if ! printf '%s\n' "$UNRELEASED_SECTION" | grep -qE '^- '; then
+        echo "CHANGELOG.md has an empty '## [Unreleased]' heading. Remove it until unreleased entries exist." >&2
+        exit 1
+    fi
 fi
 
 if [[ -z "$TARGET_VERSION" ]]; then

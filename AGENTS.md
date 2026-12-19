@@ -15,7 +15,7 @@
 - Keep all targets in Swift 6 language mode with warnings treated as errors (`Package.swift`) and strict `swift-format` lint rules (`.swift-format`).
 - Keep `FluidAudio` configured with `traits: []` unless a new feature explicitly requires TTS, diarization, or `NemoTextProcessing`.
 - Store user-downloaded models only under `~/Library/Application Support/Dictate/Models` and never commit signing identities, credentials, or model weights.
-- Keep `CHANGELOG.md` updated under `## [Unreleased]` for user-visible changes, and move those entries into a dated `## [X.Y.Z] - YYYY-MM-DD` section before bumping `CFBundleShortVersionString` or tagging a release.
+- Keep `CHANGELOG.md` updated with a `## [Unreleased]` section whenever user-visible changes are pending, and replace that heading directly with `## [X.Y.Z] - YYYY-MM-DD` before bumping `CFBundleShortVersionString` or tagging a release so no empty `Unreleased` heading remains.
 
 ## Verification
 
