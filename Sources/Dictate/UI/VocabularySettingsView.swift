@@ -27,18 +27,31 @@ struct VocabularySettingsView: View {
                 HStack(spacing: 8) {
                     TextField("Spoken phrase (e.g. swift pm)", text: $spokenDraft)
                         .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            addEntry()
+                        }
                     TextField("Exact spelling (e.g. SwiftPM)", text: $replacementDraft)
                         .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            addEntry()
+                        }
                     Button("Add") {
                         addEntry()
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .disabled(!canAddEntry)
                 }
 
                 if coordinator.settings.vocabulary.isEmpty {
-                    Text("Add project names, acronyms, or exact spellings to replace after transcription.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    ContentUnavailableView {
+                        Label("No Custom Vocabulary", systemImage: "text.book.closed")
+                            .font(.subheadline.weight(.medium))
+                    } description: {
+                        Text("Add project names, acronyms, or exact spellings to replace after transcription.")
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
                 } else {
                     ForEach(coordinator.settings.vocabulary) { entry in
                         HStack {

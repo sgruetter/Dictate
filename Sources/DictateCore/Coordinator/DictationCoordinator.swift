@@ -97,6 +97,28 @@ public struct RecentTranscript: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case general
+    case models
+    case vocabulary
+    case permissions
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .general:
+            return "General"
+        case .models:
+            return "Models"
+        case .vocabulary:
+            return "Vocabulary"
+        case .permissions:
+            return "Permissions"
+        }
+    }
+}
+
 private struct TrackedDownload {
     let token: UUID
     let task: Task<Void, Never>
@@ -114,8 +136,26 @@ public final class DictationCoordinator {
     public private(set) var transientNotice: String?
     public private(set) var modelStatuses: [String: SpeechModelStatus] = [:]
     public private(set) var availableMicrophones: [AudioInputDevice] = []
+    public private(set) var availableKeyboards: [KeyboardDevice] = []
     public private(set) var permissions: PermissionSnapshot = .unknown
     public private(set) var isRecordingShortcut = false
+    public var selectedSettingsTab: SettingsTab = .general
+    public private(set) var settingsPresentationRequestCount: UInt64 = 0
+
+    public var needsInputMonitoringPermission: Bool {
+        settings.hasKeyboardSpecificShortcuts && !permissions.inputMonitoringGranted
+    }
+
+    public var hasMissingPermissions: Bool {
+        permissions.microphone != .granted || !permissions.accessibilityGranted || needsInputMonitoringPermission
+    }
+
+    public func requestOpenSettings(tab: SettingsTab? = nil) {
+        if let tab {
+            selectedSettingsTab = tab
+        }
+        settingsPresentationRequestCount &+= 1
+    }
 
     public var lastTranscript: String? {
         recentTranscripts.first?.text
@@ -173,7 +213,7 @@ public final class DictationCoordinator {
         if settings.launchAtLogin != isLaunchEnabled {
             settings.launchAtLogin = isLaunchEnabled
         }
-        await dependencies.shortcutMonitor.start(shortcut: settings.shortcut) { [weak self] event in
+        await dependencies.shortcutMonitor.start(bindings: settings.shortcutBindings) { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.handleShortcutEvent(event)
             }
@@ -198,8 +238,13 @@ public final class DictationCoordinator {
     }
 
     public func refreshEnvironment() async {
+        let previousInputMonitoring = permissions.inputMonitoringGranted
         permissions = await dependencies.permissions.currentPermissions()
         availableMicrophones = await dependencies.audioCapture.availableInputDevices()
+        availableKeyboards = await dependencies.shortcutMonitor.availableKeyboards()
+        if permissions.inputMonitoringGranted != previousInputMonitoring {
+            await dependencies.shortcutMonitor.updateBindings(settings.shortcutBindings)
+        }
         await refreshModelStatuses()
     }
 
@@ -225,7 +270,6 @@ public final class DictationCoordinator {
         let action = gestureEngine.handle(
             event,
             mode: settings.shortcutMode,
-            isSingleModifier: settings.shortcut.isSingleModifier,
             isUnderway: session.phase.isUnderway,
             canStart: session.phase.canStart,
             canCancel: session.activeSessionID != nil
@@ -385,6 +429,14 @@ public final class DictationCoordinator {
         permissions = await dependencies.permissions.currentPermissions()
     }
 
+    public func requestInputMonitoringPermission() async {
+        _ = await dependencies.permissions.requestInputMonitoringPermission()
+        permissions = await dependencies.permissions.currentPermissions()
+        if permissions.inputMonitoringGranted {
+            await dependencies.shortcutMonitor.updateBindings(settings.shortcutBindings)
+        }
+    }
+
     public func openMicrophoneSettings() async {
         await dependencies.permissions.openMicrophoneSettings()
     }
@@ -393,19 +445,24 @@ public final class DictationCoordinator {
         await dependencies.permissions.openAccessibilitySettings()
     }
 
+    public func openInputMonitoringSettings() async {
+        await dependencies.permissions.openInputMonitoringSettings()
+    }
+
     public func updateSettings(_ mutate: (inout DictationSettings) -> Void) {
         let previous = settings
         var updated = settings
         mutate(&updated)
         updated.languageCode = DictationSettings.sanitizeLanguageCode(updated.languageCode)
+        updated.shortcutBindings = DictationSettings.sanitizeShortcutBindings(updated.shortcutBindings)
         updated.vocabulary = DictationSettings.sanitizeVocabulary(updated.vocabulary)
         settings = updated
         persistSettings()
 
-        if updated.shortcut != previous.shortcut {
+        if updated.shortcutBindings != previous.shortcutBindings {
             gestureEngine.reset()
             Task { [weak self] in
-                await self?.dependencies.shortcutMonitor.updateShortcut(updated.shortcut)
+                await self?.dependencies.shortcutMonitor.updateBindings(updated.shortcutBindings)
             }
         }
         if updated.shortcutMode != previous.shortcutMode {
@@ -502,13 +559,21 @@ public final class DictationCoordinator {
                     self.session.apply(.dismissError)
                 }
                 if self.notifyWhenDownloadReady.contains(modelID) {
-                    let shortcutLabel = self.settings.shortcut.displayString
-                    self.showTransientNotice("\(model.displayName) is ready. Press \(shortcutLabel) to dictate.")
+                    let readyNotice: String
+                    let readyBody: String
+                    if let shortcutLabel = self.settings.primaryShortcutDisplayString {
+                        readyNotice = "\(model.displayName) is ready. Press \(shortcutLabel) to dictate."
+                        readyBody = "Press \(shortcutLabel) to start dictating."
+                    } else {
+                        readyNotice = "\(model.displayName) is ready."
+                        readyBody = "Start dictation from the menu bar or configure a shortcut in Settings."
+                    }
+                    self.showTransientNotice(readyNotice)
                     await self.dependencies.notifications.notify(
                         UserNotificationMessage(
                             identifier: "dictate.model.setup",
                             title: "\(model.displayName) Ready",
-                            body: "Press \(shortcutLabel) to start dictating."
+                            body: readyBody
                         )
                     )
                     if shouldPreload, self.session.phase == .idle {
@@ -942,6 +1007,9 @@ public final class DictationCoordinator {
         }
 
         permissions = await dependencies.permissions.currentPermissions()
+        if permissions.microphone != .granted || !permissions.accessibilityGranted {
+            requestOpenSettings(tab: .permissions)
+        }
         return permissions.microphone == .granted
     }
 

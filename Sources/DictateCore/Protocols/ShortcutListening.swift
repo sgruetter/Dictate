@@ -2,10 +2,11 @@ import Foundation
 
 public protocol ShortcutListening: Sendable {
     func start(
-        shortcut: ShortcutDescriptor,
+        bindings: [ShortcutBinding],
         onEvent: @escaping @Sendable (ShortcutInputEvent) -> Void
     ) async
-    func updateShortcut(_ shortcut: ShortcutDescriptor) async
+    func updateBindings(_ bindings: [ShortcutBinding]) async
+    func availableKeyboards() async -> [KeyboardDevice]
     func setSuspended(_ suspended: Bool) async
     func stop() async
 }

@@ -8,9 +8,8 @@ struct ShortcutGestureEngineTests {
         var engine = ShortcutGestureEngine()
 
         let down1 = engine.handle(
-            .shortcutDown(at: .milliseconds(0)),
+            .shortcutDown(at: .milliseconds(0), isSingleModifier: true),
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: false,
             canStart: true
         )
@@ -20,17 +19,15 @@ struct ShortcutGestureEngineTests {
         let up1 = engine.handle(
             .shortcutUp(at: .milliseconds(120)),
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: true,
             canStart: false
         )
         #expect(up1 == .none)
 
-        // Second press stops dictation.
+        // Second press (including from a different shortcut) stops dictation.
         let down2 = engine.handle(
-            .shortcutDown(at: .milliseconds(2_000)),
+            .shortcutDown(at: .milliseconds(2_000), isSingleModifier: false),
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: true,
             canStart: false
         )
@@ -42,9 +39,8 @@ struct ShortcutGestureEngineTests {
         var engine = ShortcutGestureEngine()
 
         let down = engine.handle(
-            .shortcutDown(at: .milliseconds(100)),
+            .shortcutDown(at: .milliseconds(100), isSingleModifier: true),
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: false,
             canStart: true
         )
@@ -53,7 +49,6 @@ struct ShortcutGestureEngineTests {
         let up = engine.handle(
             .shortcutUp(at: .milliseconds(400)),
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: true,
             canStart: false
         )
@@ -65,9 +60,8 @@ struct ShortcutGestureEngineTests {
         var engine = ShortcutGestureEngine()
 
         let down = engine.handle(
-            .shortcutDown(at: .milliseconds(0)),
+            .shortcutDown(at: .milliseconds(0), isSingleModifier: false),
             mode: .hold,
-            isSingleModifier: false,
             isUnderway: false,
             canStart: true
         )
@@ -76,7 +70,6 @@ struct ShortcutGestureEngineTests {
         let up = engine.handle(
             .shortcutUp(at: .milliseconds(50)),
             mode: .hold,
-            isSingleModifier: false,
             isUnderway: true,
             canStart: false
         )
@@ -88,9 +81,8 @@ struct ShortcutGestureEngineTests {
         var engine = ShortcutGestureEngine()
 
         let down = engine.handle(
-            .shortcutDown(at: .milliseconds(0)),
+            .shortcutDown(at: .milliseconds(0), isSingleModifier: false),
             mode: .toggle,
-            isSingleModifier: false,
             isUnderway: false,
             canStart: true
         )
@@ -99,21 +91,19 @@ struct ShortcutGestureEngineTests {
         let up = engine.handle(
             .shortcutUp(at: .milliseconds(1_500)),
             mode: .toggle,
-            isSingleModifier: false,
             isUnderway: true,
             canStart: false
         )
         #expect(up == .none)
     }
 
-    @Test("Single modifier cancels dictation when chorded with another key")
+    @Test("Single modifier cancels dictation when chorded with another key while key combos do not")
     func singleModifierCancelsOnOtherKey() {
         var engine = ShortcutGestureEngine()
 
         let down = engine.handle(
-            .shortcutDown(at: .milliseconds(0)),
+            .shortcutDown(at: .milliseconds(0), isSingleModifier: true),
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: false,
             canStart: true
         )
@@ -123,7 +113,6 @@ struct ShortcutGestureEngineTests {
         let chord = engine.handle(
             .otherKeyPressed,
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: true,
             canStart: false
         )
@@ -133,11 +122,28 @@ struct ShortcutGestureEngineTests {
         let up = engine.handle(
             .shortcutUp(at: .milliseconds(500)),
             mode: .auto,
-            isSingleModifier: true,
             isUnderway: false,
             canStart: true
         )
         #expect(up == .none)
+
+        // A combo shortcut press does not cancel on `.otherKeyPressed`.
+        #expect(
+            engine.handle(
+                .shortcutDown(at: .milliseconds(600), isSingleModifier: false),
+                mode: .hold,
+                isUnderway: false,
+                canStart: true
+            ) == .start
+        )
+        #expect(
+            engine.handle(
+                .otherKeyPressed,
+                mode: .hold,
+                isUnderway: true,
+                canStart: false
+            ) == .none
+        )
     }
 
     @Test("Key repeat events while held are ignored and external stop does not restart")
@@ -146,9 +152,8 @@ struct ShortcutGestureEngineTests {
 
         #expect(
             engine.handle(
-                .shortcutDown(at: .milliseconds(0)),
+                .shortcutDown(at: .milliseconds(0), isSingleModifier: false),
                 mode: .hold,
-                isSingleModifier: false,
                 isUnderway: false,
                 canStart: true
             ) == .start
@@ -159,9 +164,8 @@ struct ShortcutGestureEngineTests {
         // Key repeat arriving after silence auto-stop must not restart dictation.
         #expect(
             engine.handle(
-                .shortcutDown(at: .milliseconds(500)),
+                .shortcutDown(at: .milliseconds(500), isSingleModifier: false),
                 mode: .hold,
-                isSingleModifier: false,
                 isUnderway: false,
                 canStart: true
             ) == .none
@@ -176,7 +180,6 @@ struct ShortcutGestureEngineTests {
             engine.handle(
                 .escapePressed,
                 mode: .auto,
-                isSingleModifier: true,
                 isUnderway: false,
                 canStart: true
             ) == .none
@@ -186,7 +189,6 @@ struct ShortcutGestureEngineTests {
             engine.handle(
                 .escapePressed,
                 mode: .auto,
-                isSingleModifier: true,
                 isUnderway: true,
                 canStart: false
             ) == .cancel
@@ -197,7 +199,6 @@ struct ShortcutGestureEngineTests {
             engine.handle(
                 .escapePressed,
                 mode: .auto,
-                isSingleModifier: true,
                 isUnderway: false,
                 canStart: false,
                 canCancel: true

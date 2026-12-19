@@ -1,14 +1,15 @@
 import Carbon.HIToolbox
 import CoreGraphics
+import Darwin
 import DictateCore
 import Foundation
+import IOKit.hidsystem
 import os
 
 private struct ShortcutTapState: Sendable {
-    var shortcut: ShortcutDescriptor = .defaultShortcut
+    var matcher = ShortcutInputMatcher()
+    var hasStarted = false
     var isSuspended = false
-    var isSingleModifierPressed = false
-    var isComboPressed = false
     var onEvent: (@Sendable (ShortcutInputEvent) -> Void)?
 }
 
@@ -65,17 +66,20 @@ private final class EventTapHandle: @unchecked Sendable {
 private final class TapCallbackBox: Sendable {
     let state: OSAllocatedUnfairLock<ShortcutTapState>
     let handle: EventTapHandle
+    let hidMonitor: KeyboardHIDMonitor
     let clock: SystemDictationClock
     let onTapLost: @Sendable () -> Void
 
     init(
         state: OSAllocatedUnfairLock<ShortcutTapState>,
         handle: EventTapHandle,
+        hidMonitor: KeyboardHIDMonitor,
         clock: SystemDictationClock,
         onTapLost: @escaping @Sendable () -> Void
     ) {
         self.state = state
         self.handle = handle
+        self.hidMonitor = hidMonitor
         self.clock = clock
         self.onTapLost = onTapLost
     }
@@ -106,87 +110,94 @@ private final class TapCallbackBox: Sendable {
         let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let timestamp = clock.now()
         let rawModifiers = CGEventShortcutMonitor.keyModifiers(from: event.flags)
-        let modifiers = ShortcutDescriptor.normalizedModifiers(rawModifiers, forKeyCode: keyCode)
 
-        let decision:
-            (emittedEvent: ShortcutInputEvent?, shouldSwallow: Bool, handler: (@Sendable (ShortcutInputEvent) -> Void)?) =
-                state.withLock { current in
-                    guard !current.isSuspended, let onEvent = current.onEvent else {
-                        return (nil, false, nil)
-                    }
+        let eventKind: RawKeyboardEventKind
+        switch type {
+        case .keyDown:
+            eventKind = .keyDown(isAutorepeat: isAutorepeat)
+        case .keyUp:
+            eventKind = .keyUp
+        case .flagsChanged:
+            eventKind = .flagsChanged
+        default:
+            return Unmanaged.passUnretained(event)
+        }
 
-                    if type == .keyDown, keyCode == UInt16(kVK_Escape),
-                        modifiers.isEmpty || current.isComboPressed || current.isSingleModifierPressed
-                    {
-                        current.isSingleModifierPressed = false
-                        current.isComboPressed = false
-                        return (.escapePressed, false, onEvent)
-                    }
+        let needsKeyboardID = state.withLock { current -> Bool in
+            guard !current.isSuspended, current.onEvent != nil else {
+                return false
+            }
+            return current.matcher.needsKeyboardID(
+                forKind: eventKind,
+                keyCode: keyCode,
+                rawModifiers: rawModifiers
+            )
+        }
 
-                    switch current.shortcut {
-                    case .singleModifier(let modifierKind):
-                        if type == .flagsChanged {
-                            if keyCode == modifierKind.keyCode {
-                                let isFlagDown = rawModifiers.contains(modifierKind.modifierFlag)
-                                if isFlagDown, !current.isSingleModifierPressed {
-                                    if rawModifiers == modifierKind.modifierFlag {
-                                        current.isSingleModifierPressed = true
-                                        return (.shortcutDown(at: timestamp), false, onEvent)
-                                    }
-                                } else if !isFlagDown, current.isSingleModifierPressed {
-                                    current.isSingleModifierPressed = false
-                                    return (.shortcutUp(at: timestamp), false, onEvent)
-                                }
-                            } else if current.isSingleModifierPressed {
-                                current.isSingleModifierPressed = false
-                                return (.otherKeyPressed, false, onEvent)
-                            }
-                        } else if type == .keyDown, current.isSingleModifierPressed {
-                            current.isSingleModifierPressed = false
-                            return (.otherKeyPressed, false, onEvent)
-                        }
-                        return (nil, false, onEvent)
+        let keyboardID: String?
+        if needsKeyboardID {
+            let isDown: Bool
+            switch type {
+            case .keyDown:
+                isDown = true
+            case .keyUp:
+                isDown = false
+            case .flagsChanged:
+                isDown = CGEventShortcutMonitor.isModifierKeyDown(keyCode: keyCode, flags: event.flags)
+            default:
+                isDown = false
+            }
+            let isHardwareEvent = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
+            // Match KeyboardHIDMonitor's CLOCK_UPTIME_RAW nanosecond domain rather than raw CGEventTimestamp ticks.
+            let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            keyboardID = hidMonitor.resolveKeyboardID(
+                forKeyCode: keyCode,
+                isDown: isDown,
+                isAutorepeat: isAutorepeat,
+                eventTimestampNs: nowNs,
+                allowShortWait: isHardwareEvent && !isAutorepeat
+            )
+        } else {
+            keyboardID = nil
+        }
 
-                    case .keyCombo(let targetKeyCode, let targetModifiers, _):
-                        if type == .keyDown, keyCode == targetKeyCode, modifiers == targetModifiers {
-                            if !isAutorepeat, !current.isComboPressed {
-                                current.isComboPressed = true
-                                return (.shortcutDown(at: timestamp), true, onEvent)
-                            }
-                            return (nil, true, onEvent)
-                        } else if type == .keyUp, current.isComboPressed, keyCode == targetKeyCode {
-                            current.isComboPressed = false
-                            return (.shortcutUp(at: timestamp), true, onEvent)
-                        } else if type == .flagsChanged, current.isComboPressed,
-                            !modifiers.isSuperset(of: targetModifiers)
-                        {
-                            current.isComboPressed = false
-                            return (.shortcutUp(at: timestamp), false, onEvent)
-                        }
-                        return (nil, false, onEvent)
-                    }
+        let rawEvent = RawKeyboardEvent(
+            kind: eventKind,
+            keyCode: keyCode,
+            rawModifiers: rawModifiers,
+            timestamp: timestamp,
+            keyboardID: keyboardID
+        )
+
+        let decision: (result: ShortcutMatchResult, handler: (@Sendable (ShortcutInputEvent) -> Void)?) =
+            state.withLock { current in
+                guard !current.isSuspended, let onEvent = current.onEvent else {
+                    return (.none, nil)
                 }
+                return (current.matcher.process(rawEvent), onEvent)
+            }
 
-        if let emittedEvent = decision.emittedEvent, let handler = decision.handler {
+        if let emittedEvent = decision.result.emittedEvent, let handler = decision.handler {
             handler(emittedEvent)
         }
 
-        return decision.shouldSwallow ? nil : Unmanaged.passUnretained(event)
+        return decision.result.shouldSwallow ? nil : Unmanaged.passUnretained(event)
     }
 
     private func resetPressedState() {
         state.withLock { current in
-            current.isSingleModifierPressed = false
-            current.isComboPressed = false
+            current.matcher.resetPressedState()
         }
+        hidMonitor.resetState()
     }
 }
 
-/// Manages a `CGEventTap` on the main run loop; re-attempts attachment automatically if Accessibility
-/// permission is granted or restored after launch.
+/// Manages a `CGEventTap` on the main run loop and an on-demand `IOHIDManager` for per-keyboard bindings.
+/// Re-attempts attachment automatically if Accessibility or Input Monitoring permission is granted after launch.
 public final class CGEventShortcutMonitor: ShortcutListening, Sendable {
     private let state = OSAllocatedUnfairLock<ShortcutTapState>(initialState: ShortcutTapState())
     private let handle = EventTapHandle()
+    private let hidMonitor = KeyboardHIDMonitor()
     private let clock = SystemDictationClock()
     private let retryTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
@@ -197,67 +208,87 @@ public final class CGEventShortcutMonitor: ShortcutListening, Sendable {
             task?.cancel()
             task = nil
         }
+        hidMonitor.stop()
         handle.invalidate()
     }
 
     public func start(
-        shortcut: ShortcutDescriptor,
+        bindings: [ShortcutBinding],
         onEvent: @escaping @Sendable (ShortcutInputEvent) -> Void
     ) async {
+        let hidActive = configureHIDMonitor(for: bindings)
         state.withLock { current in
-            current.shortcut = shortcut
+            current.hasStarted = true
             current.onEvent = onEvent
-            current.isSingleModifierPressed = false
-            current.isComboPressed = false
+            current.matcher.update(bindings: bindings, keyboardIdentificationEnabled: hidActive)
         }
         await MainActor.run {
-            self.installTapOrRetry()
+            self.installOrScheduleRetry()
         }
     }
 
-    public func updateShortcut(_ shortcut: ShortcutDescriptor) async {
+    public func updateBindings(_ bindings: [ShortcutBinding]) async {
+        let isStarted = state.withLock { $0.hasStarted }
+        let hidActive = isStarted ? configureHIDMonitor(for: bindings) : false
         state.withLock { current in
-            current.shortcut = shortcut
-            current.isSingleModifierPressed = false
-            current.isComboPressed = false
+            current.matcher.update(bindings: bindings, keyboardIdentificationEnabled: hidActive)
+        }
+        guard isStarted else {
+            return
         }
         await MainActor.run {
-            if !self.handle.isInstalled {
-                self.installTapOrRetry()
-            }
+            self.installOrScheduleRetry()
         }
+    }
+
+    public func availableKeyboards() async -> [KeyboardDevice] {
+        KeyboardDiscoveryService.connectedKeyboards()
     }
 
     public func setSuspended(_ suspended: Bool) async {
         state.withLock { current in
             current.isSuspended = suspended
             if suspended {
-                current.isSingleModifierPressed = false
-                current.isComboPressed = false
+                current.matcher.resetPressedState()
             }
+        }
+        if suspended {
+            hidMonitor.resetState()
         }
     }
 
     public func stop() async {
         cancelRetryTask()
+        hidMonitor.stop()
         await MainActor.run {
             self.handle.invalidate()
         }
         state.withLock { current in
+            current.hasStarted = false
             current.onEvent = nil
-            current.isSingleModifierPressed = false
-            current.isComboPressed = false
+            current.matcher.update(bindings: current.matcher.bindings, keyboardIdentificationEnabled: false)
         }
     }
 
+    private func configureHIDMonitor(for bindings: [ShortcutBinding]) -> Bool {
+        let hasSpecificBindings = bindings.contains { $0.scope.isSpecific }
+        guard hasSpecificBindings else {
+            hidMonitor.stop()
+            return false
+        }
+        return hidMonitor.startIfAuthorized()
+    }
+
     @MainActor
-    private func installTapOrRetry() {
-        if installTap() {
+    private func installOrScheduleRetry() {
+        let tapReady = installTap()
+        let hidReady = refreshHIDAttachment()
+        if tapReady, hidReady {
             cancelRetryTask()
             return
         }
 
-        // Poll lightly until the user grants Accessibility permission in System Settings.
+        // Poll lightly until the user grants Accessibility or Input Monitoring in System Settings.
         let alreadyRunning = retryTaskLock.withLock { $0 != nil }
         guard !alreadyRunning else {
             return
@@ -268,13 +299,28 @@ public final class CGEventShortcutMonitor: ShortcutListening, Sendable {
                 guard let self, !Task.isCancelled else {
                     return
                 }
-                if self.installTap() {
+                let currentTapReady = self.installTap()
+                let currentHIDReady = self.refreshHIDAttachment()
+                if currentTapReady, currentHIDReady {
                     self.cancelRetryTask()
                     return
                 }
             }
         }
         retryTaskLock.withLock { $0 = task }
+    }
+
+    private func refreshHIDAttachment() -> Bool {
+        let bindings = state.withLock { $0.matcher.bindings }
+        let needsHID = bindings.contains { $0.scope.isSpecific }
+        guard needsHID else {
+            hidMonitor.stop()
+            state.withLock { $0.matcher.setKeyboardIdentificationEnabled(false) }
+            return true
+        }
+        let started = hidMonitor.startIfAuthorized()
+        state.withLock { $0.matcher.setKeyboardIdentificationEnabled(started) }
+        return started
     }
 
     @MainActor
@@ -291,11 +337,12 @@ public final class CGEventShortcutMonitor: ShortcutListening, Sendable {
         let box = TapCallbackBox(
             state: state,
             handle: handle,
+            hidMonitor: hidMonitor,
             clock: clock,
             onTapLost: { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.handle.invalidate()
-                    self?.installTapOrRetry()
+                    self?.installOrScheduleRetry()
                 }
             }
         )
@@ -357,5 +404,93 @@ public final class CGEventShortcutMonitor: ShortcutListening, Sendable {
             result.insert(.function)
         }
         return result
+    }
+
+    /// Checks device-dependent modifier bits from `IOLLEvent.h`, falling back to the generic flag when
+    /// an external keyboard driver omits side-specific modifier masks.
+    static func isModifierKeyDown(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        switch Int(keyCode) {
+        case kVK_Control:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICELCTLKEYMASK),
+                oppositeMask: UInt64(NX_DEVICERCTLKEYMASK),
+                genericFlag: .maskControl
+            )
+        case kVK_RightControl:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICERCTLKEYMASK),
+                oppositeMask: UInt64(NX_DEVICELCTLKEYMASK),
+                genericFlag: .maskControl
+            )
+        case kVK_Shift:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICELSHIFTKEYMASK),
+                oppositeMask: UInt64(NX_DEVICERSHIFTKEYMASK),
+                genericFlag: .maskShift
+            )
+        case kVK_RightShift:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICERSHIFTKEYMASK),
+                oppositeMask: UInt64(NX_DEVICELSHIFTKEYMASK),
+                genericFlag: .maskShift
+            )
+        case kVK_Command:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICELCMDKEYMASK),
+                oppositeMask: UInt64(NX_DEVICERCMDKEYMASK),
+                genericFlag: .maskCommand
+            )
+        case kVK_RightCommand:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICERCMDKEYMASK),
+                oppositeMask: UInt64(NX_DEVICELCMDKEYMASK),
+                genericFlag: .maskCommand
+            )
+        case kVK_Option:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICELALTKEYMASK),
+                oppositeMask: UInt64(NX_DEVICERALTKEYMASK),
+                genericFlag: .maskAlternate
+            )
+        case kVK_RightOption:
+            return isSidedModifierDown(
+                flags: flags,
+                sideMask: UInt64(NX_DEVICERALTKEYMASK),
+                oppositeMask: UInt64(NX_DEVICELALTKEYMASK),
+                genericFlag: .maskAlternate
+            )
+        case kVK_Function:
+            return flags.contains(.maskSecondaryFn)
+        case kVK_CapsLock:
+            return flags.contains(.maskAlphaShift)
+        default:
+            if let kind = ModifierKeyKind.from(keyCode: keyCode) {
+                return keyModifiers(from: flags).contains(kind.modifierFlag)
+            }
+            return false
+        }
+    }
+
+    private static func isSidedModifierDown(
+        flags: CGEventFlags,
+        sideMask: UInt64,
+        oppositeMask: UInt64,
+        genericFlag: CGEventFlags
+    ) -> Bool {
+        let raw = flags.rawValue
+        if (raw & sideMask) != 0 {
+            return true
+        }
+        if (raw & oppositeMask) != 0 {
+            return false
+        }
+        return flags.contains(genericFlag)
     }
 }

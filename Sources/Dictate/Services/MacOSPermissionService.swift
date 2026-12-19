@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import DictateCore
 import Foundation
+import IOKit.hidsystem
 
 @MainActor
 public final class MacOSPermissionService: PermissionChecking {
@@ -22,7 +23,8 @@ public final class MacOSPermissionService: PermissionChecking {
         }
         return PermissionSnapshot(
             microphone: micState,
-            accessibilityGranted: AXIsProcessTrusted()
+            accessibilityGranted: AXIsProcessTrusted(),
+            inputMonitoringGranted: IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
         )
     }
 
@@ -36,6 +38,10 @@ public final class MacOSPermissionService: PermissionChecking {
         return AXIsProcessTrustedWithOptions(options)
     }
 
+    public func requestInputMonitoringPermission() async -> Bool {
+        IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+    }
+
     public func openMicrophoneSettings() async {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") else {
             return
@@ -45,6 +51,14 @@ public final class MacOSPermissionService: PermissionChecking {
 
     public func openAccessibilitySettings() async {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    public func openInputMonitoringSettings() async {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
         else {
             return
         }

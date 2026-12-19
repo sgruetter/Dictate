@@ -20,21 +20,33 @@ public enum PermissionState: Equatable, Sendable {
 public struct PermissionSnapshot: Equatable, Sendable {
     public let microphone: PermissionState
     public let accessibilityGranted: Bool
+    public let inputMonitoringGranted: Bool
 
-    public init(microphone: PermissionState, accessibilityGranted: Bool) {
+    public init(
+        microphone: PermissionState,
+        accessibilityGranted: Bool,
+        inputMonitoringGranted: Bool = false
+    ) {
         self.microphone = microphone
         self.accessibilityGranted = accessibilityGranted
+        self.inputMonitoringGranted = inputMonitoringGranted
     }
 
-    public static let unknown = PermissionSnapshot(microphone: .notDetermined, accessibilityGranted: false)
+    public static let unknown = PermissionSnapshot(
+        microphone: .notDetermined,
+        accessibilityGranted: false,
+        inputMonitoringGranted: false
+    )
 }
 
 public protocol PermissionChecking: Sendable {
     func currentPermissions() async -> PermissionSnapshot
     func requestMicrophonePermission() async -> Bool
     func requestAccessibilityPermission() async -> Bool
+    func requestInputMonitoringPermission() async -> Bool
     func openMicrophoneSettings() async
     func openAccessibilitySettings() async
+    func openInputMonitoringSettings() async
 }
 
 public protocol LaunchAtLoginManaging: Sendable {

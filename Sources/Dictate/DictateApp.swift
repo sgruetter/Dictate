@@ -6,6 +6,7 @@ import SwiftUI
 final class AppRuntime {
     let coordinator: DictationCoordinator
     let hudController: RecordingHUDController
+    let settingsWindowController: SettingsWindowController
     private var hasBootstrapped = false
     private var isShuttingDown = false
 
@@ -26,6 +27,7 @@ final class AppRuntime {
         let coordinator = DictationCoordinator(dependencies: dependencies)
         self.coordinator = coordinator
         self.hudController = RecordingHUDController(coordinator: coordinator)
+        self.settingsWindowController = SettingsWindowController(coordinator: coordinator)
     }
 
     func startIfNeeded() {
@@ -34,6 +36,7 @@ final class AppRuntime {
         }
         hasBootstrapped = true
         hudController.startObserving()
+        settingsWindowController.startObserving()
         Task {
             await coordinator.bootstrap()
         }
@@ -45,6 +48,7 @@ final class AppRuntime {
         }
         isShuttingDown = true
         hudController.stopObserving()
+        settingsWindowController.stopObserving()
         await coordinator.shutdown()
     }
 }
@@ -100,10 +104,5 @@ struct DictateApp: App {
             MenuBarLabelView(coordinator: appDelegate.runtime.coordinator)
         }
         .menuBarExtraStyle(.menu)
-
-        Window("Dictate Settings", id: SettingsWindowID.main) {
-            SettingsView(coordinator: appDelegate.runtime.coordinator)
-        }
-        .windowResizability(.contentSize)
     }
 }

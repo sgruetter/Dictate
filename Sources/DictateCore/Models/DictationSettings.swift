@@ -76,10 +76,12 @@ public enum ModelUnloadOption: Int, CaseIterable, Codable, Hashable, Sendable {
 public struct DictationSettings: Codable, Equatable, Sendable {
     public static let maxVocabularyEntries = 200
     public static let maxVocabularyPhraseLength = 120
+    public static let maxShortcutBindings = 50
+    public static let defaultShortcutBindings: [ShortcutBinding] = [.defaultAnyKeyboard]
 
     public var selectedModelID: String
     public var languageCode: String
-    public var shortcut: ShortcutDescriptor
+    public var shortcutBindings: [ShortcutBinding]
     public var shortcutMode: ShortcutTriggerMode
     public var silenceAutoStop: SilenceAutoStopOption
     public var modelUnloadDelay: ModelUnloadOption
@@ -93,7 +95,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public init(
         selectedModelID: String = SpeechModelCatalog.defaultModelID,
         languageCode: String = DictationLanguage.autoCode,
-        shortcut: ShortcutDescriptor = .defaultShortcut,
+        shortcutBindings: [ShortcutBinding] = DictationSettings.defaultShortcutBindings,
         shortcutMode: ShortcutTriggerMode = .auto,
         silenceAutoStop: SilenceAutoStopOption = .seconds60,
         modelUnloadDelay: ModelUnloadOption = .minutes15,
@@ -108,7 +110,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
             SpeechModelCatalog.model(for: selectedModelID) ?? SpeechModelCatalog.defaultModel
         self.selectedModelID = resolvedModel.id
         self.languageCode = Self.sanitizeLanguageCode(languageCode)
-        self.shortcut = shortcut
+        self.shortcutBindings = Self.sanitizeShortcutBindings(shortcutBindings)
         self.shortcutMode = shortcutMode
         self.silenceAutoStop = silenceAutoStop
         self.modelUnloadDelay = modelUnloadDelay
@@ -122,6 +124,33 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
     public static let `default` = DictationSettings()
 
+    public var anyKeyboardBindings: [ShortcutBinding] {
+        shortcutBindings.filter { !$0.scope.isSpecific }
+    }
+
+    public var keyboardSpecificBindings: [ShortcutBinding] {
+        shortcutBindings.filter { $0.scope.isSpecific }
+    }
+
+    public var hasKeyboardSpecificShortcuts: Bool {
+        shortcutBindings.contains { $0.scope.isSpecific }
+    }
+
+    public var primaryShortcutDisplayString: String? {
+        guard !shortcutBindings.isEmpty else {
+            return nil
+        }
+        let primary = anyKeyboardBindings.first ?? shortcutBindings[0]
+        if shortcutBindings.count == 1 {
+            return primary.shortcut.displayString
+        }
+        return "\(primary.shortcut.displayString) +\(shortcutBindings.count - 1)"
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case shortcut
+    }
+
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let rawModelID = try container.decodeIfPresent(String.self, forKey: .selectedModelID)
@@ -132,8 +161,26 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
         self.selectedModelID = validModelID
         self.languageCode = Self.sanitizeLanguageCode(rawLanguage)
-        self.shortcut =
-            (try? container.decodeIfPresent(ShortcutDescriptor.self, forKey: .shortcut)) ?? .defaultShortcut
+        if container.contains(.shortcutBindings) {
+            let decodedBindings =
+                (try? container.decode([ShortcutBinding].self, forKey: .shortcutBindings))
+                ?? Self.defaultShortcutBindings
+            self.shortcutBindings = Self.sanitizeShortcutBindings(decodedBindings)
+        } else {
+            let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            if let legacyShortcut = try? legacyContainer.decodeIfPresent(ShortcutDescriptor.self, forKey: .shortcut) {
+                let migrated = Self.sanitizeShortcutBindings([
+                    ShortcutBinding(
+                        id: ShortcutBinding.defaultAnyKeyboard.id,
+                        scope: .anyKeyboard,
+                        shortcut: legacyShortcut
+                    )
+                ])
+                self.shortcutBindings = migrated.isEmpty ? Self.defaultShortcutBindings : migrated
+            } else {
+                self.shortcutBindings = Self.defaultShortcutBindings
+            }
+        }
         self.shortcutMode =
             (try? container.decodeIfPresent(ShortcutTriggerMode.self, forKey: .shortcutMode)) ?? .auto
         self.silenceAutoStop =
@@ -148,6 +195,72 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         self.persistRecentTranscripts =
             try container.decodeIfPresent(Bool.self, forKey: .persistRecentTranscripts) ?? false
+    }
+
+    public static func sanitizeShortcutBindings(_ bindings: [ShortcutBinding]) -> [ShortcutBinding] {
+        struct DedupeKey: Hashable {
+            let scopeKey: String
+            let shortcut: ShortcutDescriptor
+        }
+        var seen: Set<DedupeKey> = []
+        var sanitized: [ShortcutBinding] = []
+        sanitized.reserveCapacity(min(bindings.count, maxShortcutBindings))
+
+        for binding in bindings {
+            guard sanitized.count < maxShortcutBindings else {
+                break
+            }
+            let normalizedScope: KeyboardScope
+            switch binding.scope {
+            case .anyKeyboard:
+                normalizedScope = .anyKeyboard
+            case .specific(let device):
+                normalizedScope = .specific(
+                    KeyboardDevice(
+                        id: device.id,
+                        name: device.name,
+                        isBuiltIn: device.isBuiltIn,
+                        vendorID: device.vendorID,
+                        productID: device.productID,
+                        serialNumber: device.serialNumber,
+                        transport: device.transport
+                    )
+                )
+            }
+            let normalizedShortcut: ShortcutDescriptor
+            switch binding.shortcut {
+            case .singleModifier(let modifier):
+                normalizedShortcut = .singleModifier(modifier)
+            case .keyCombo(let keyCode, let modifiers, let keyLabel):
+                let adjustedModifiers = ShortcutDescriptor.normalizedModifiers(modifiers, forKeyCode: keyCode)
+                if adjustedModifiers.isEmpty, !ShortcutDescriptor.isStandaloneAllowed(keyCode: keyCode) {
+                    continue
+                }
+                let trimmedLabel = keyLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedLabel =
+                    trimmedLabel.isEmpty
+                    ? (ShortcutDescriptor.functionKeyLabel(for: keyCode) ?? "Key \(keyCode)")
+                    : trimmedLabel
+                normalizedShortcut = .keyCombo(
+                    keyCode: keyCode,
+                    modifiers: adjustedModifiers,
+                    keyLabel: resolvedLabel
+                )
+            }
+
+            let dedupeKey = DedupeKey(scopeKey: normalizedScope.matchKey, shortcut: normalizedShortcut)
+            guard seen.insert(dedupeKey).inserted else {
+                continue
+            }
+            sanitized.append(
+                ShortcutBinding(
+                    id: binding.id,
+                    scope: normalizedScope,
+                    shortcut: normalizedShortcut
+                )
+            )
+        }
+        return sanitized
     }
 
     public static func sanitizeLanguageCode(_ rawCode: String) -> String {

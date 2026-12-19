@@ -215,19 +215,26 @@ private actor FakeTextInserter: TextInserting {
 }
 
 private actor FakeShortcutMonitor: ShortcutListening {
-    var activeShortcut: ShortcutDescriptor?
+    var activeBindings: [ShortcutBinding] = []
+    var keyboards: [KeyboardDevice] = [
+        KeyboardDevice(name: "Apple Internal Keyboard", isBuiltIn: true)
+    ]
     var suspended = false
 
     func start(
-        shortcut: ShortcutDescriptor,
+        bindings: [ShortcutBinding],
         onEvent: @escaping @Sendable (ShortcutInputEvent) -> Void
     ) async {
         _ = onEvent
-        activeShortcut = shortcut
+        activeBindings = bindings
     }
 
-    func updateShortcut(_ shortcut: ShortcutDescriptor) async {
-        activeShortcut = shortcut
+    func updateBindings(_ bindings: [ShortcutBinding]) async {
+        activeBindings = bindings
+    }
+
+    func availableKeyboards() async -> [KeyboardDevice] {
+        keyboards
     }
 
     func setSuspended(_ suspended: Bool) async {
@@ -235,7 +242,7 @@ private actor FakeShortcutMonitor: ShortcutListening {
     }
 
     func stop() async {
-        activeShortcut = nil
+        activeBindings = []
     }
 }
 
@@ -248,11 +255,17 @@ private actor FakeSoundPlayer: SoundFeedbackPlaying {
 }
 
 private actor FakePermissions: PermissionChecking {
-    var snapshot = PermissionSnapshot(microphone: .granted, accessibilityGranted: true)
+    var snapshot = PermissionSnapshot(
+        microphone: .granted,
+        accessibilityGranted: true,
+        inputMonitoringGranted: true
+    )
     var microphoneRequestCount = 0
     var accessibilityRequestCount = 0
+    var inputMonitoringRequestCount = 0
     var openMicrophoneSettingsCount = 0
     var grantMicrophoneOnRequest = true
+    var grantInputMonitoringOnRequest = true
 
     func currentPermissions() async -> PermissionSnapshot {
         snapshot
@@ -263,13 +276,15 @@ private actor FakePermissions: PermissionChecking {
         if grantMicrophoneOnRequest {
             snapshot = PermissionSnapshot(
                 microphone: .granted,
-                accessibilityGranted: snapshot.accessibilityGranted
+                accessibilityGranted: snapshot.accessibilityGranted,
+                inputMonitoringGranted: snapshot.inputMonitoringGranted
             )
             return true
         }
         snapshot = PermissionSnapshot(
             microphone: .denied,
-            accessibilityGranted: snapshot.accessibilityGranted
+            accessibilityGranted: snapshot.accessibilityGranted,
+            inputMonitoringGranted: snapshot.inputMonitoringGranted
         )
         return false
     }
@@ -279,11 +294,26 @@ private actor FakePermissions: PermissionChecking {
         return snapshot.accessibilityGranted
     }
 
+    func requestInputMonitoringPermission() async -> Bool {
+        inputMonitoringRequestCount += 1
+        if grantInputMonitoringOnRequest {
+            snapshot = PermissionSnapshot(
+                microphone: snapshot.microphone,
+                accessibilityGranted: snapshot.accessibilityGranted,
+                inputMonitoringGranted: true
+            )
+            return true
+        }
+        return false
+    }
+
     func openMicrophoneSettings() async {
         openMicrophoneSettingsCount += 1
     }
 
     func openAccessibilitySettings() async {}
+
+    func openInputMonitoringSettings() async {}
 
     func setSnapshot(_ newSnapshot: PermissionSnapshot) {
         snapshot = newSnapshot
@@ -397,6 +427,7 @@ private struct CoordinatorFixture {
     let audio: FakeAudioCapture
     let speech: FakeSpeechEngine
     let inserter: FakeTextInserter
+    let shortcuts: FakeShortcutMonitor
     let sounds: FakeSoundPlayer
     let permissions: FakePermissions
     let notifier: FakeNotifier
@@ -443,6 +474,7 @@ private struct CoordinatorFixture {
         self.audio = audio
         self.speech = speech
         self.inserter = inserter
+        self.shortcuts = shortcuts
         self.sounds = sounds
         self.permissions = permissions
         self.notifier = notifier
@@ -484,7 +516,7 @@ struct DictationCoordinatorTests {
         let fixture = CoordinatorFixture(settings: settings)
         await fixture.coordinator.bootstrap()
 
-        fixture.coordinator.handleShortcutEvent(.shortcutDown(at: .milliseconds(0)))
+        fixture.coordinator.handleShortcutEvent(.shortcutDown(at: .milliseconds(0), isSingleModifier: true))
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
 
         fixture.coordinator.handleShortcutEvent(.shortcutUp(at: .milliseconds(500)))
@@ -928,5 +960,90 @@ struct DictationCoordinatorTests {
         fixture.coordinator.updateSettings { $0.persistRecentTranscripts = false }
         #expect(fixture.transcriptStore.stored.isEmpty)
         #expect(fixture.transcriptStore.clearCount == 1)
+    }
+
+    @Test("Input Monitoring is needed only when per-keyboard shortcuts exist and updates monitor on grant")
+    func inputMonitoringNeededOnlyForPerKeyboardBindings() async {
+        let externalKeyboard = KeyboardDevice(
+            name: "Keychron Q1",
+            isBuiltIn: false,
+            vendorID: 13_364,
+            productID: 1_000
+        )
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.permissions.setSnapshot(
+            PermissionSnapshot(
+                microphone: .granted,
+                accessibilityGranted: true,
+                inputMonitoringGranted: false
+            )
+        )
+        await fixture.coordinator.bootstrap()
+
+        #expect(fixture.coordinator.availableKeyboards.count == 1)
+        #expect(fixture.coordinator.needsInputMonitoringPermission == false)
+        #expect(await fixture.permissions.inputMonitoringRequestCount == 0)
+
+        fixture.coordinator.updateSettings { settings in
+            settings.shortcutBindings.append(
+                ShortcutBinding(
+                    scope: .specific(externalKeyboard),
+                    shortcut: .keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18")
+                )
+            )
+        }
+        #expect(fixture.coordinator.needsInputMonitoringPermission == true)
+        for _ in 0..<50 {
+            if await fixture.shortcuts.activeBindings.count == 2 {
+                break
+            }
+            await Task.yield()
+        }
+        #expect(await fixture.shortcuts.activeBindings.count == 2)
+
+        await fixture.coordinator.requestInputMonitoringPermission()
+        #expect(await fixture.permissions.inputMonitoringRequestCount == 1)
+        #expect(fixture.coordinator.needsInputMonitoringPermission == false)
+    }
+
+    @Test("Starting dictation opens Settings on Permissions tab when Microphone or Accessibility is missing")
+    func missingPermissionsOpenSettingsOnDictationStart() async {
+        // When Microphone and Accessibility are granted, starting dictation does not steal focus.
+        let grantedFixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await grantedFixture.coordinator.bootstrap()
+        grantedFixture.coordinator.startDictation()
+        #expect(await grantedFixture.waitUntil { grantedFixture.coordinator.session.phase == .listening })
+        #expect(grantedFixture.coordinator.settingsPresentationRequestCount == 0)
+        grantedFixture.coordinator.cancelDictation()
+
+        // When Microphone is denied, starting dictation requests opening Settings on the Permissions tab.
+        let deniedMicFixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await deniedMicFixture.permissions.setSnapshot(
+            PermissionSnapshot(microphone: .denied, accessibilityGranted: true, inputMonitoringGranted: true)
+        )
+        await deniedMicFixture.coordinator.bootstrap()
+        #expect(deniedMicFixture.coordinator.hasMissingPermissions == true)
+        deniedMicFixture.coordinator.startDictation()
+        let errored = await deniedMicFixture.waitUntil {
+            if case .error = deniedMicFixture.coordinator.session.phase {
+                return true
+            }
+            return false
+        }
+        #expect(errored)
+        #expect(deniedMicFixture.coordinator.settingsPresentationRequestCount == 1)
+        #expect(deniedMicFixture.coordinator.selectedSettingsTab == .permissions)
+
+        // When Accessibility is missing, starting dictation also opens Settings on the Permissions tab.
+        let missingAXFixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await missingAXFixture.permissions.setSnapshot(
+            PermissionSnapshot(microphone: .granted, accessibilityGranted: false, inputMonitoringGranted: true)
+        )
+        await missingAXFixture.coordinator.bootstrap()
+        #expect(missingAXFixture.coordinator.hasMissingPermissions == true)
+        missingAXFixture.coordinator.startDictation()
+        #expect(await missingAXFixture.waitUntil { missingAXFixture.coordinator.settingsPresentationRequestCount == 1 })
+        #expect(missingAXFixture.coordinator.selectedSettingsTab == .permissions)
+        missingAXFixture.coordinator.cancelDictation()
     }
 }

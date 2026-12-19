@@ -4,13 +4,18 @@ import SwiftUI
 
 struct MenuBarView: View {
     let coordinator: DictationCoordinator
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(statusLine)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            if coordinator.hasMissingPermissions {
+                Button("Grant Missing Permissions...") {
+                    coordinator.requestOpenSettings(tab: .permissions)
+                }
+            }
 
             Divider()
 
@@ -71,7 +76,7 @@ struct MenuBarView: View {
             }
 
             Button("Settings...") {
-                openSettingsWindow()
+                coordinator.requestOpenSettings()
             }
             .keyboardShortcut(",", modifiers: .command)
 
@@ -95,10 +100,16 @@ struct MenuBarView: View {
             if !coordinator.permissions.accessibilityGranted || coordinator.permissions.microphone != .granted {
                 return "Permissions needed — click Start Dictation to allow"
             }
+            if coordinator.needsInputMonitoringPermission {
+                return "Input Monitoring needed for per-keyboard shortcuts"
+            }
             if modelStatus.isReadyLocally {
                 return "Ready — \(coordinator.activeModel.displayName)"
             }
-            return "Ready — press \(coordinator.settings.shortcut.displayString) to download model"
+            if let shortcutLabel = coordinator.settings.primaryShortcutDisplayString {
+                return "Ready — press \(shortcutLabel) to download model"
+            }
+            return "Ready — click Start Dictation to download model"
         case .starting:
             return "Starting microphone..."
         case .listening:
@@ -116,18 +127,10 @@ struct MenuBarView: View {
     }
 
     private var primaryActionTitle: String {
-        if coordinator.session.phase.isUnderway {
-            return "Stop Dictation (\(coordinator.settings.shortcut.displayString))"
+        let baseTitle = coordinator.session.phase.isUnderway ? "Stop Dictation" : "Start Dictation"
+        guard let shortcutLabel = coordinator.settings.primaryShortcutDisplayString else {
+            return baseTitle
         }
-        return "Start Dictation (\(coordinator.settings.shortcut.displayString))"
+        return "\(baseTitle) (\(shortcutLabel))"
     }
-
-    private func openSettingsWindow() {
-        NSApplication.shared.activate()
-        openWindow(id: SettingsWindowID.main)
-    }
-}
-
-enum SettingsWindowID {
-    static let main = "dictate-settings"
 }

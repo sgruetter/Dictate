@@ -144,8 +144,32 @@ public enum ShortcutDescriptor: Codable, Hashable, Sendable {
     case singleModifier(ModifierKeyKind)
     case keyCombo(keyCode: UInt16, modifiers: KeyModifiers, keyLabel: String)
 
+    // Carbon virtual key codes from HIToolbox/Events.h for F1-F20.
+    private static let functionKeyLabels: [UInt16: String] = [
+        0x7A: "F1",
+        0x78: "F2",
+        0x63: "F3",
+        0x76: "F4",
+        0x60: "F5",
+        0x61: "F6",
+        0x62: "F7",
+        0x64: "F8",
+        0x65: "F9",
+        0x6D: "F10",
+        0x67: "F11",
+        0x6F: "F12",
+        0x69: "F13",
+        0x6B: "F14",
+        0x71: "F15",
+        0x6A: "F16",
+        0x40: "F17",
+        0x4F: "F18",
+        0x50: "F19",
+        0x5A: "F20",
+    ]
+
     // macOS implicitly sets the secondary Fn modifier flag on navigation and function keys.
-    private static let implicitFunctionKeyCodes: Set<UInt16> = [
+    private static let implicitFunctionKeyCodes: Set<UInt16> = Set(functionKeyLabels.keys).union([
         0x72,  // Help
         0x73,  // Home
         0x74,  // Page Up
@@ -156,10 +180,15 @@ public enum ShortcutDescriptor: Codable, Hashable, Sendable {
         0x7C,  // Right Arrow
         0x7D,  // Down Arrow
         0x7E,  // Up Arrow
-        0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64,  // F1-F8
-        0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A,  // F9-F16
-        0x40, 0x4F, 0x50, 0x5A,  // F17-F20
-    ]
+    ])
+
+    public static func functionKeyLabel(for keyCode: UInt16) -> String? {
+        functionKeyLabels[keyCode]
+    }
+
+    public static func isStandaloneAllowed(keyCode: UInt16) -> Bool {
+        functionKeyLabels[keyCode] != nil
+    }
 
     public static func normalizedModifiers(_ modifiers: KeyModifiers, forKeyCode keyCode: UInt16) -> KeyModifiers {
         guard implicitFunctionKeyCodes.contains(keyCode) else {

@@ -1,3 +1,4 @@
+import AppKit
 import DictateCore
 import SwiftUI
 
@@ -5,59 +6,394 @@ struct SettingsView: View {
     let coordinator: DictationCoordinator
 
     var body: some View {
-        TabView {
-            GeneralSettingsTab(coordinator: coordinator)
-                .tabItem {
-                    Label("General", systemImage: "gearshape")
+        NavigationSplitView {
+            List(
+                selection: Binding<SettingsTab?>(
+                    get: { coordinator.selectedSettingsTab },
+                    set: { selection in
+                        if let selection {
+                            coordinator.selectedSettingsTab = selection
+                        }
+                    }
+                )
+            ) {
+                ForEach(SettingsTab.allCases) { tab in
+                    SidebarRowView(
+                        tab: tab,
+                        showAttentionBadge: tab == .permissions && coordinator.hasMissingPermissions
+                    )
+                    .tag(tab)
                 }
-
-            ModelsSettingsView(coordinator: coordinator)
-                .tabItem {
-                    Label("Models", systemImage: "waveform")
-                }
-
-            VocabularySettingsView(coordinator: coordinator)
-                .tabItem {
-                    Label("Vocabulary", systemImage: "text.book.closed")
-                }
-
-            PermissionsSettingsTab(coordinator: coordinator)
-                .tabItem {
-                    Label("Permissions", systemImage: "lock.shield")
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 190, ideal: 205, max: 235)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SidebarStatusFooter(coordinator: coordinator)
+            }
+        } detail: {
+            detailContent
+                .navigationTitle(coordinator.selectedSettingsTab.displayName)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            Task {
+                                await coordinator.refreshEnvironment()
+                            }
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                        .help("Refresh permissions, connected devices, and models")
+                    }
                 }
         }
-        .frame(width: 620, height: 500)
+        .frame(minWidth: 700, minHeight: 500)
+        .task {
+            await coordinator.refreshEnvironment()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task {
+                await coordinator.refreshEnvironment()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        switch coordinator.selectedSettingsTab {
+        case .general:
+            GeneralSettingsTab(coordinator: coordinator)
+        case .models:
+            ModelsSettingsView(coordinator: coordinator)
+        case .vocabulary:
+            VocabularySettingsView(coordinator: coordinator)
+        case .permissions:
+            PermissionsSettingsTab(coordinator: coordinator)
+        }
+    }
+}
+
+private struct SidebarRowView: View {
+    let tab: SettingsTab
+    let showAttentionBadge: Bool
+
+    var body: some View {
+        HStack(spacing: 9) {
+            SettingsIconBadge(systemImage: iconName, color: badgeColor)
+
+            Text(tab.displayName)
+                .font(.body)
+
+            Spacer()
+
+            if showAttentionBadge {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityLabel("Action needed")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var iconName: String {
+        switch tab {
+        case .general:
+            return "gearshape.fill"
+        case .models:
+            return "waveform"
+        case .vocabulary:
+            return "text.book.closed.fill"
+        case .permissions:
+            return "lock.shield.fill"
+        }
+    }
+
+    private var badgeColor: Color {
+        switch tab {
+        case .general:
+            return .gray
+        case .models:
+            return .blue
+        case .vocabulary:
+            return .purple
+        case .permissions:
+            return showAttentionBadge ? .orange : .green
+        }
+    }
+}
+
+private struct SidebarStatusFooter: View {
+    let coordinator: DictationCoordinator
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider()
+                .padding(.bottom, 4)
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7, height: 7)
+                Text(statusLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            Text(coordinator.activeModel.displayName)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 12)
+        .padding(.top, 4)
+    }
+
+    private var statusColor: Color {
+        if coordinator.hasMissingPermissions {
+            return .orange
+        }
+        let status = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
+        if status.isDownloading {
+            return .blue
+        }
+        return status.isReadyLocally ? .green : .secondary
+    }
+
+    private var statusLabel: String {
+        if coordinator.hasMissingPermissions {
+            return "Permissions needed"
+        }
+        let status = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
+        if case .downloading(let progress) = status {
+            return "Downloading (\(Int((progress * 100).rounded()))%)"
+        }
+        return status.isReadyLocally ? "Ready locally" : "Model not downloaded"
+    }
+}
+
+struct SettingsIconBadge: View {
+    let systemImage: String
+    let color: Color
+    var size: CGFloat = 22
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: size * 0.52, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(color.gradient, in: RoundedRectangle(cornerRadius: size * 0.27, style: .continuous))
+    }
+}
+
+private struct PermissionCalloutView: View {
+    let title: String
+    let message: String
+    let actionTitle: String
+    let action: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 16))
+                .symbolRenderingMode(.multicolor)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button(actionTitle, action: action)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+        )
     }
 }
 
 private struct GeneralSettingsTab: View {
     let coordinator: DictationCoordinator
+    @State private var recordingBindingID: UUID?
+    @State private var captureParser = ShortcutCaptureParser()
+    @State private var eventMonitor: Any?
+    @State private var suspendSyncTask: Task<Void, Never>?
+    @State private var shortcutFeedback: String?
 
     var body: some View {
         Form {
-            Section("Shortcut") {
-                LabeledContent("Global shortcut") {
-                    ShortcutRecorderView(coordinator: coordinator)
-                }
-
-                Picker(
-                    "Shortcut mode",
-                    selection: Binding(
-                        get: { coordinator.settings.shortcutMode },
-                        set: { mode in
-                            coordinator.updateSettings { $0.shortcutMode = mode }
+            Section("Shortcuts") {
+                if !coordinator.permissions.accessibilityGranted {
+                    PermissionCalloutView(
+                        title: "Accessibility permission is required",
+                        message:
+                            "Global shortcuts cannot trigger until Accessibility is granted for Dictate in System Settings.",
+                        actionTitle: "Grant"
+                    ) {
+                        Task {
+                            await coordinator.requestAccessibilityPermission()
+                            await coordinator.openAccessibilitySettings()
                         }
-                    )
-                ) {
-                    ForEach(ShortcutTriggerMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
                     }
                 }
-                .pickerStyle(.segmented)
 
-                Text(coordinator.settings.shortcutMode.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker(
+                        "Shortcut mode",
+                        selection: Binding(
+                            get: { coordinator.settings.shortcutMode },
+                            set: { mode in
+                                coordinator.updateSettings { $0.shortcutMode = mode }
+                            }
+                        )
+                    ) {
+                        ForEach(ShortcutTriggerMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(coordinator.settings.shortcutMode.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Default (Any Keyboard)")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            addBinding(for: .anyKeyboard)
+                        } label: {
+                            Label("Add", systemImage: "plus")
+                        }
+                        .controlSize(.small)
+                        .disabled(coordinator.settings.shortcutBindings.count >= DictationSettings.maxShortcutBindings)
+                    }
+
+                    if coordinator.settings.anyKeyboardBindings.isEmpty {
+                        Text("No default shortcut. Keyboards without specific rules below will not start dictation.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(coordinator.settings.anyKeyboardBindings) { binding in
+                            HStack {
+                                Label("Any Keyboard", systemImage: "keyboard")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                ShortcutBindingRowView(
+                                    shortcut: binding.shortcut,
+                                    isCapturing: recordingBindingID == binding.id,
+                                    onToggleCapture: { toggleRecording(for: binding.id) },
+                                    onSelectPreset: { applyShortcut($0, to: binding.id) },
+                                    onRemove: { removeBinding(id: binding.id) }
+                                )
+                            }
+                        }
+                        Text("Used for any keyboard that does not have specific shortcuts configured below.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Per-Keyboard Shortcuts")
+                            .font(.subheadline.weight(.semibold))
+
+                        Spacer()
+
+                        Menu {
+                            if coordinator.availableKeyboards.isEmpty {
+                                Text("No keyboards detected")
+                            } else {
+                                ForEach(coordinator.availableKeyboards) { keyboard in
+                                    Button(keyboardMenuTitle(keyboard)) {
+                                        addBinding(for: .specific(keyboard))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Add for Keyboard", systemImage: "plus")
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(
+                            coordinator.availableKeyboards.isEmpty
+                                || coordinator.settings.shortcutBindings.count >= DictationSettings.maxShortcutBindings
+                        )
+
+                        Button {
+                            Task {
+                                await coordinator.refreshEnvironment()
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .controlSize(.small)
+                        .help("Refresh connected keyboards and permissions")
+                    }
+
+                    if coordinator.needsInputMonitoringPermission {
+                        PermissionCalloutView(
+                            title: "Input Monitoring permission is required",
+                            message:
+                                "Per-keyboard shortcuts are paused until Input Monitoring is granted. Default (Any Keyboard) shortcuts remain active.",
+                            actionTitle: "Grant"
+                        ) {
+                            Task {
+                                await coordinator.requestInputMonitoringPermission()
+                                await coordinator.openInputMonitoringSettings()
+                            }
+                        }
+                    }
+
+                    if coordinator.settings.keyboardSpecificBindings.isEmpty {
+                        Text(
+                            "Add shortcuts for specific internal or external keyboards. Multiple shortcuts can target the same keyboard."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(coordinator.settings.keyboardSpecificBindings) { binding in
+                            HStack(spacing: 10) {
+                                keyboardPicker(for: binding)
+                                    .frame(minWidth: 165, maxWidth: 230)
+
+                                Spacer(minLength: 4)
+
+                                ShortcutBindingRowView(
+                                    shortcut: binding.shortcut,
+                                    isCapturing: recordingBindingID == binding.id,
+                                    onToggleCapture: { toggleRecording(for: binding.id) },
+                                    onSelectPreset: { applyShortcut($0, to: binding.id) },
+                                    onRemove: { removeBinding(id: binding.id) }
+                                )
+                            }
+                        }
+
+                        Text("When a keyboard has shortcuts here, Default (Any Keyboard) shortcuts do not fire on it.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let feedback = shortcutFeedback {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
             }
 
             Section("Audio & Memory") {
@@ -90,6 +426,7 @@ private struct GeneralSettingsTab: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .controlSize(.small)
                     .help("Refresh microphones")
                 }
 
@@ -143,25 +480,200 @@ private struct GeneralSettingsTab: View {
                     )
                 )
 
-                Toggle(
-                    "Save recent transcripts across restarts",
-                    isOn: Binding(
-                        get: { coordinator.settings.persistRecentTranscripts },
-                        set: { enabled in
-                            coordinator.updateSettings { $0.persistRecentTranscripts = enabled }
-                        }
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        "Save recent transcripts across restarts",
+                        isOn: Binding(
+                            get: { coordinator.settings.persistRecentTranscripts },
+                            set: { enabled in
+                                coordinator.updateSettings { $0.persistRecentTranscripts = enabled }
+                            }
+                        )
                     )
-                )
-                Text(
-                    "Off by default. Stores up to 10 recent transcripts locally with owner-only file permissions. Turning this off deletes the saved file."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                    Text(
+                        "Off by default. Stores up to 10 recent transcripts locally with owner-only file permissions. Turning this off deletes the saved file."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
-        .task {
-            await coordinator.refreshEnvironment()
+        .onDisappear {
+            stopRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            stopRecording()
+        }
+    }
+
+    private func keyboardMenuTitle(_ keyboard: KeyboardDevice) -> String {
+        keyboard.isBuiltIn ? "\(keyboard.name) (Built-in)" : keyboard.name
+    }
+
+    @ViewBuilder
+    private func keyboardPicker(for binding: ShortcutBinding) -> some View {
+        let currentID = binding.scope.keyboardID ?? ""
+        let connected = coordinator.availableKeyboards
+        let isConnected = connected.contains { $0.id == currentID }
+
+        Picker(
+            "Keyboard",
+            selection: Binding(
+                get: { currentID },
+                set: { selectedID in
+                    updateKeyboardScope(bindingID: binding.id, keyboardID: selectedID)
+                }
+            )
+        ) {
+            ForEach(connected) { keyboard in
+                Text(keyboardMenuTitle(keyboard)).tag(keyboard.id)
+            }
+            if !isConnected, case .specific(let savedDevice) = binding.scope {
+                Text("\(savedDevice.name) (Disconnected)").tag(savedDevice.id)
+            }
+        }
+        .labelsHidden()
+    }
+
+    private func addBinding(for scope: KeyboardScope) {
+        shortcutFeedback = nil
+        guard
+            let initialShortcut = ShortcutPreset.nextAvailable(
+                forScopeKey: scope.matchKey,
+                existing: coordinator.settings.shortcutBindings
+            )
+        else {
+            shortcutFeedback = "Record a custom shortcut after removing or editing an existing one."
+            return
+        }
+
+        let newBinding = ShortcutBinding(scope: scope, shortcut: initialShortcut)
+        coordinator.updateSettings { settings in
+            settings.shortcutBindings.append(newBinding)
+        }
+        startRecording(for: newBinding.id)
+    }
+
+    private func removeBinding(id: UUID) {
+        shortcutFeedback = nil
+        if recordingBindingID == id {
+            stopRecording()
+        }
+        coordinator.updateSettings { settings in
+            settings.shortcutBindings.removeAll { $0.id == id }
+        }
+    }
+
+    private func updateKeyboardScope(bindingID: UUID, keyboardID: String) {
+        shortcutFeedback = nil
+        guard let targetDevice = coordinator.availableKeyboards.first(where: { $0.id == keyboardID }) else {
+            return
+        }
+        guard let existing = coordinator.settings.shortcutBindings.first(where: { $0.id == bindingID }) else {
+            return
+        }
+        let targetScope = KeyboardScope.specific(targetDevice)
+        let isDuplicate = coordinator.settings.shortcutBindings.contains { other in
+            other.id != bindingID
+                && other.scope.matchKey == targetScope.matchKey
+                && other.shortcut == existing.shortcut
+        }
+        if isDuplicate {
+            shortcutFeedback = "\(existing.shortcut.displayString) is already assigned to \(targetDevice.name)."
+            return
+        }
+        coordinator.updateSettings { settings in
+            guard let index = settings.shortcutBindings.firstIndex(where: { $0.id == bindingID }) else {
+                return
+            }
+            settings.shortcutBindings[index].scope = targetScope
+        }
+    }
+
+    private func applyShortcut(_ shortcut: ShortcutDescriptor, to bindingID: UUID) {
+        shortcutFeedback = nil
+        guard let target = coordinator.settings.shortcutBindings.first(where: { $0.id == bindingID }) else {
+            stopRecording()
+            return
+        }
+        let isDuplicate = coordinator.settings.shortcutBindings.contains { other in
+            other.id != bindingID
+                && other.scope.matchKey == target.scope.matchKey
+                && other.shortcut == shortcut
+        }
+        if isDuplicate {
+            shortcutFeedback = "\(shortcut.displayString) is already assigned to \(target.scope.displayName)."
+            stopRecording()
+            return
+        }
+        coordinator.updateSettings { settings in
+            guard let index = settings.shortcutBindings.firstIndex(where: { $0.id == bindingID }) else {
+                return
+            }
+            settings.shortcutBindings[index].shortcut = shortcut
+        }
+        stopRecording()
+    }
+
+    private func toggleRecording(for bindingID: UUID) {
+        if recordingBindingID == bindingID {
+            stopRecording()
+        } else {
+            startRecording(for: bindingID)
+        }
+    }
+
+    private func startRecording(for bindingID: UUID) {
+        shortcutFeedback = nil
+        let wasRecording = recordingBindingID != nil
+        recordingBindingID = bindingID
+        captureParser.reset()
+
+        if !wasRecording {
+            syncRecordingState(true)
+        }
+
+        if eventMonitor == nil {
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+                handleCapturedEvent(event)
+                return nil
+            }
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+        captureParser.reset()
+        if recordingBindingID != nil {
+            recordingBindingID = nil
+            syncRecordingState(false)
+        }
+    }
+
+    private func syncRecordingState(_ recording: Bool) {
+        let previous = suspendSyncTask
+        suspendSyncTask = Task { @MainActor in
+            await previous?.value
+            await coordinator.setShortcutRecording(recording)
+        }
+    }
+
+    private func handleCapturedEvent(_ event: NSEvent) {
+        guard let bindingID = recordingBindingID else {
+            stopRecording()
+            return
+        }
+        switch captureParser.handle(event) {
+        case .ignored:
+            break
+        case .cancelled:
+            stopRecording()
+        case .captured(let shortcut):
+            applyShortcut(shortcut, to: bindingID)
         }
     }
 }
@@ -172,72 +684,132 @@ private struct PermissionsSettingsTab: View {
     var body: some View {
         Form {
             Section("Required Permissions") {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Microphone")
-                            .font(.headline)
-                        Text("Captures speech locally for on-device transcription. Audio never leaves this Mac.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    permissionBadge(isGranted: coordinator.permissions.microphone == .granted)
-                    if coordinator.permissions.microphone != .granted {
-                        Button("Allow") {
-                            Task {
-                                if coordinator.permissions.microphone == .notDetermined {
-                                    await coordinator.requestMicrophonePermission()
-                                } else {
-                                    await coordinator.openMicrophoneSettings()
-                                }
-                            }
+                PermissionRowView(
+                    icon: "mic.fill",
+                    iconColor: .pink,
+                    title: "Microphone",
+                    description: "Captures speech locally for on-device transcription. Audio never leaves this Mac.",
+                    badgeText: coordinator.permissions.microphone == .granted ? "Granted" : "Not Granted",
+                    badgeIcon: coordinator.permissions.microphone == .granted
+                        ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
+                    badgeColor: coordinator.permissions.microphone == .granted ? .green : .orange,
+                    actionTitle: coordinator.permissions.microphone == .granted ? nil : "Allow"
+                ) {
+                    Task {
+                        if coordinator.permissions.microphone == .notDetermined {
+                            await coordinator.requestMicrophonePermission()
+                        } else {
+                            await coordinator.openMicrophoneSettings()
                         }
-                        .controlSize(.small)
                     }
                 }
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Accessibility")
-                            .font(.headline)
-                        Text("Required for the global shortcut and pasting transcribed text at your cursor.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    permissionBadge(isGranted: coordinator.permissions.accessibilityGranted)
-                    if !coordinator.permissions.accessibilityGranted {
-                        Button("Grant") {
-                            Task {
-                                await coordinator.requestAccessibilityPermission()
-                                await coordinator.openAccessibilitySettings()
-                            }
-                        }
-                        .controlSize(.small)
+                PermissionRowView(
+                    icon: "accessibility",
+                    iconColor: .blue,
+                    title: "Accessibility",
+                    description: "Required for global shortcuts and pasting transcribed text at your cursor.",
+                    badgeText: coordinator.permissions.accessibilityGranted ? "Granted" : "Not Granted",
+                    badgeIcon: coordinator.permissions.accessibilityGranted
+                        ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
+                    badgeColor: coordinator.permissions.accessibilityGranted ? .green : .orange,
+                    actionTitle: coordinator.permissions.accessibilityGranted ? nil : "Grant"
+                ) {
+                    Task {
+                        await coordinator.requestAccessibilityPermission()
+                        await coordinator.openAccessibilitySettings()
                     }
                 }
             }
 
             Section {
-                Button("Refresh Permission Status") {
+                PermissionRowView(
+                    icon: "keyboard.fill",
+                    iconColor: .indigo,
+                    title: "Input Monitoring",
+                    description:
+                        "Required only when per-keyboard shortcuts are configured, to identify which keyboard sent a keystroke.",
+                    badgeText: inputMonitoringBadgeText,
+                    badgeIcon: inputMonitoringBadgeIcon,
+                    badgeColor: inputMonitoringBadgeColor,
+                    actionTitle: coordinator.permissions.inputMonitoringGranted ? nil : "Grant"
+                ) {
                     Task {
-                        await coordinator.refreshEnvironment()
+                        await coordinator.requestInputMonitoringPermission()
+                        await coordinator.openInputMonitoringSettings()
                     }
                 }
+            } header: {
+                Text("Per-Keyboard Shortcuts")
+            } footer: {
+                Text("Permission status updates automatically when you return to Dictate from System Settings.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .task {
-            await coordinator.refreshEnvironment()
-        }
     }
 
-    private func permissionBadge(isGranted: Bool) -> some View {
-        Label(
-            isGranted ? "Granted" : "Not Granted",
-            systemImage: isGranted ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
-        )
-        .font(.caption.weight(.medium))
-        .foregroundStyle(isGranted ? .green : .orange)
+    private var inputMonitoringBadgeText: String {
+        if coordinator.permissions.inputMonitoringGranted {
+            return "Granted"
+        }
+        return coordinator.settings.hasKeyboardSpecificShortcuts ? "Not Granted" : "Optional"
+    }
+
+    private var inputMonitoringBadgeIcon: String {
+        if coordinator.permissions.inputMonitoringGranted {
+            return "checkmark.circle.fill"
+        }
+        return coordinator.settings.hasKeyboardSpecificShortcuts ? "exclamationmark.circle.fill" : "minus.circle"
+    }
+
+    private var inputMonitoringBadgeColor: Color {
+        if coordinator.permissions.inputMonitoringGranted {
+            return .green
+        }
+        return coordinator.settings.hasKeyboardSpecificShortcuts ? .orange : .secondary
+    }
+}
+
+private struct PermissionRowView: View {
+    let icon: String
+    let iconColor: Color
+    let title: String
+    let description: String
+    let badgeText: String
+    let badgeIcon: String
+    let badgeColor: Color
+    let actionTitle: String?
+    let action: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            SettingsIconBadge(systemImage: icon, color: iconColor, size: 28)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.headline)
+                Text(description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Label(badgeText, systemImage: badgeIcon)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(badgeColor.opacity(0.12), in: Capsule())
+                .foregroundStyle(badgeColor)
+
+            if let actionTitle {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.vertical, 3)
     }
 }

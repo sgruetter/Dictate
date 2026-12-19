@@ -3,100 +3,49 @@ import Carbon.HIToolbox
 import DictateCore
 import SwiftUI
 
-struct ShortcutRecorderView: View {
-    let coordinator: DictationCoordinator
-    @State private var isCapturing = false
-    @State private var pendingModifier: ModifierKeyKind?
-    @State private var eventMonitor: Any?
-    @State private var suspendSyncTask: Task<Void, Never>?
+enum ShortcutPreset {
+    static let all: [(title: String, shortcut: ShortcutDescriptor)] = [
+        ("Right Option", .singleModifier(.rightOption)),
+        ("Left Option", .singleModifier(.leftOption)),
+        ("Right Command", .singleModifier(.rightCommand)),
+        ("Fn / Globe", .singleModifier(.function)),
+        ("⌥ Space", .keyCombo(keyCode: UInt16(kVK_Space), modifiers: [.option], keyLabel: "Space")),
+        ("F18", .keyCombo(keyCode: UInt16(kVK_F18), modifiers: [], keyLabel: "F18")),
+    ]
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Text(isCapturing ? "Press shortcut or tap a modifier..." : coordinator.settings.shortcut.displayString)
-                    .font(.system(.body, design: .rounded).weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isCapturing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.12))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(isCapturing ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: 1)
-                    )
-
-                Button(isCapturing ? "Cancel" : "Record") {
-                    if isCapturing {
-                        stopCapturing()
-                    } else {
-                        startCapturing()
-                    }
-                }
-            }
-
-            HStack(spacing: 6) {
-                Text("Presets:")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                presetButton("Right Option", shortcut: .singleModifier(.rightOption))
-                presetButton("Fn / Globe", shortcut: .singleModifier(.function))
-                presetButton(
-                    "⌥ Space",
-                    shortcut: .keyCombo(keyCode: UInt16(kVK_Space), modifiers: [.option], keyLabel: "Space")
-                )
+    static func nextAvailable(forScopeKey scopeKey: String, existing: [ShortcutBinding]) -> ShortcutDescriptor? {
+        let used = Set(existing.filter { $0.scope.matchKey == scopeKey }.map(\.shortcut))
+        for candidate in all where !used.contains(candidate.shortcut) {
+            return candidate.shortcut
+        }
+        for keyCode in [
+            UInt16(kVK_F13), UInt16(kVK_F14), UInt16(kVK_F15), UInt16(kVK_F16), UInt16(kVK_F17), UInt16(kVK_F19),
+            UInt16(kVK_F20),
+        ] {
+            let label = ShortcutDescriptor.functionKeyLabel(for: keyCode) ?? "Key \(keyCode)"
+            let descriptor = ShortcutDescriptor.keyCombo(keyCode: keyCode, modifiers: [], keyLabel: label)
+            if !used.contains(descriptor) {
+                return descriptor
             }
         }
-        .onDisappear {
-            stopCapturing()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            stopCapturing()
-        }
+        return nil
     }
+}
 
-    private func presetButton(_ title: String, shortcut: ShortcutDescriptor) -> some View {
-        Button(title) {
-            stopCapturing()
-            coordinator.updateSettings { $0.shortcut = shortcut }
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-    }
+struct ShortcutCaptureParser {
+    private var pendingModifier: ModifierKeyKind?
 
-    private func startCapturing() {
-        stopCapturing()
-        isCapturing = true
+    mutating func reset() {
         pendingModifier = nil
-        syncRecordingState(true)
-
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
-            handleCapturedEvent(event)
-            return nil
-        }
     }
 
-    private func stopCapturing() {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
-        pendingModifier = nil
-        if isCapturing {
-            isCapturing = false
-            syncRecordingState(false)
-        }
+    enum Outcome {
+        case ignored
+        case cancelled
+        case captured(ShortcutDescriptor)
     }
 
-    private func syncRecordingState(_ recording: Bool) {
-        let previous = suspendSyncTask
-        suspendSyncTask = Task { @MainActor in
-            await previous?.value
-            await coordinator.setShortcutRecording(recording)
-        }
-    }
-
-    private func handleCapturedEvent(_ event: NSEvent) {
+    mutating func handle(_ event: NSEvent) -> Outcome {
         let keyCode = event.keyCode
         let rawModifiers = Self.keyModifiers(from: event.modifierFlags)
         let modifiers = ShortcutDescriptor.normalizedModifiers(rawModifiers, forKeyCode: keyCode)
@@ -104,33 +53,31 @@ struct ShortcutRecorderView: View {
         if event.type == .keyDown {
             pendingModifier = nil
             if keyCode == UInt16(kVK_Escape), modifiers.isEmpty {
-                stopCapturing()
-                return
+                return .cancelled
             }
-            guard !modifiers.isEmpty else {
-                return
+            if modifiers.isEmpty, !ShortcutDescriptor.isStandaloneAllowed(keyCode: keyCode) {
+                return .ignored
             }
             let label = Self.keyLabel(for: event)
-            let shortcut = ShortcutDescriptor.keyCombo(keyCode: keyCode, modifiers: modifiers, keyLabel: label)
-            coordinator.updateSettings { $0.shortcut = shortcut }
-            stopCapturing()
-            return
+            return .captured(.keyCombo(keyCode: keyCode, modifiers: modifiers, keyLabel: label))
         }
 
         if event.type == .flagsChanged {
             guard let modifierKind = ModifierKeyKind.from(keyCode: keyCode) else {
                 pendingModifier = nil
-                return
+                return .ignored
             }
             if rawModifiers == modifierKind.modifierFlag {
                 pendingModifier = modifierKind
             } else if rawModifiers.isEmpty, pendingModifier == modifierKind {
-                coordinator.updateSettings { $0.shortcut = .singleModifier(modifierKind) }
-                stopCapturing()
+                pendingModifier = nil
+                return .captured(.singleModifier(modifierKind))
             } else {
                 pendingModifier = nil
             }
         }
+
+        return .ignored
     }
 
     private static func keyModifiers(from flags: NSEvent.ModifierFlags) -> KeyModifiers {
@@ -154,6 +101,9 @@ struct ShortcutRecorderView: View {
     }
 
     private static func keyLabel(for event: NSEvent) -> String {
+        if let functionLabel = ShortcutDescriptor.functionKeyLabel(for: event.keyCode) {
+            return functionLabel
+        }
         switch Int(event.keyCode) {
         case kVK_Space:
             return "Space"
@@ -163,6 +113,18 @@ struct ShortcutRecorderView: View {
             return "Tab"
         case kVK_Delete:
             return "Delete"
+        case kVK_ForwardDelete:
+            return "⌦"
+        case kVK_Home:
+            return "Home"
+        case kVK_End:
+            return "End"
+        case kVK_PageUp:
+            return "PgUp"
+        case kVK_PageDown:
+            return "PgDn"
+        case kVK_Help:
+            return "Help"
         case kVK_UpArrow:
             return "↑"
         case kVK_DownArrow:
@@ -178,6 +140,66 @@ struct ShortcutRecorderView: View {
                 return chars.uppercased()
             }
             return "Key \(event.keyCode)"
+        }
+    }
+}
+
+struct ShortcutBindingRowView: View {
+    let shortcut: ShortcutDescriptor
+    let isCapturing: Bool
+    let onToggleCapture: () -> Void
+    let onSelectPreset: (ShortcutDescriptor) -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(isCapturing ? "Press shortcut, modifier, or F1–F20…" : shortcut.displayString)
+                .font(.system(.callout, design: .rounded).weight(.medium))
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isCapturing ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(
+                            isCapturing ? Color.accentColor : Color.primary.opacity(0.14),
+                            lineWidth: isCapturing ? 1.5 : 0.75
+                        )
+                )
+                .animation(.easeOut(duration: 0.14), value: isCapturing)
+
+            Button(isCapturing ? "Cancel" : "Record") {
+                onToggleCapture()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Menu {
+                ForEach(ShortcutPreset.all, id: \.title) { preset in
+                    Button(preset.title) {
+                        onSelectPreset(preset.shortcut)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .symbolRenderingMode(.hierarchical)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Choose a preset shortcut")
+
+            Button(role: .destructive) {
+                onRemove()
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove shortcut")
         }
     }
 }

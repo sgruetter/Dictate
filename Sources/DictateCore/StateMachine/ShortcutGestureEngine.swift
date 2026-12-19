@@ -1,7 +1,7 @@
 import Foundation
 
 public enum ShortcutInputEvent: Equatable, Sendable {
-    case shortcutDown(at: Duration)
+    case shortcutDown(at: Duration, isSingleModifier: Bool)
     case shortcutUp(at: Duration)
     case otherKeyPressed
     case escapePressed
@@ -20,6 +20,7 @@ public struct ShortcutGestureEngine: Sendable {
 
     private struct ActivePress: Sendable {
         let pressedAt: Duration
+        let isSingleModifier: Bool
         let startedDictation: Bool
         var chordedWithOtherKey: Bool
     }
@@ -45,7 +46,6 @@ public struct ShortcutGestureEngine: Sendable {
     public mutating func handle(
         _ event: ShortcutInputEvent,
         mode: ShortcutTriggerMode,
-        isSingleModifier: Bool,
         isUnderway: Bool,
         canStart: Bool,
         canCancel: Bool? = nil
@@ -56,7 +56,7 @@ public struct ShortcutGestureEngine: Sendable {
             return (canCancel ?? isUnderway) ? .cancel : .none
 
         case .otherKeyPressed:
-            guard isSingleModifier, var press = activePress else {
+            guard var press = activePress, press.isSingleModifier else {
                 return .none
             }
             let shouldCancel = press.startedDictation && !press.chordedWithOtherKey && isUnderway
@@ -64,7 +64,7 @@ public struct ShortcutGestureEngine: Sendable {
             activePress = press
             return shouldCancel ? .cancel : .none
 
-        case .shortcutDown(let timestamp):
+        case .shortcutDown(let timestamp, let isSingleModifier):
             // Ignore key repeats while the shortcut is already held.
             guard activePress == nil else {
                 return .none
@@ -73,32 +73,57 @@ public struct ShortcutGestureEngine: Sendable {
             switch mode {
             case .toggle:
                 if isUnderway {
-                    activePress = ActivePress(pressedAt: timestamp, startedDictation: false, chordedWithOtherKey: false)
+                    activePress = ActivePress(
+                        pressedAt: timestamp,
+                        isSingleModifier: isSingleModifier,
+                        startedDictation: false,
+                        chordedWithOtherKey: false
+                    )
                     return .stop
                 }
                 guard canStart else {
                     return .none
                 }
-                activePress = ActivePress(pressedAt: timestamp, startedDictation: true, chordedWithOtherKey: false)
+                activePress = ActivePress(
+                    pressedAt: timestamp,
+                    isSingleModifier: isSingleModifier,
+                    startedDictation: true,
+                    chordedWithOtherKey: false
+                )
                 return .start
 
             case .hold:
                 guard canStart else {
                     return .none
                 }
-                activePress = ActivePress(pressedAt: timestamp, startedDictation: true, chordedWithOtherKey: false)
+                activePress = ActivePress(
+                    pressedAt: timestamp,
+                    isSingleModifier: isSingleModifier,
+                    startedDictation: true,
+                    chordedWithOtherKey: false
+                )
                 return .start
 
             case .auto:
                 if isUnderway {
                     // A prior short tap started hands-free dictation; the next press stops it.
-                    activePress = ActivePress(pressedAt: timestamp, startedDictation: false, chordedWithOtherKey: false)
+                    activePress = ActivePress(
+                        pressedAt: timestamp,
+                        isSingleModifier: isSingleModifier,
+                        startedDictation: false,
+                        chordedWithOtherKey: false
+                    )
                     return .stop
                 }
                 guard canStart else {
                     return .none
                 }
-                activePress = ActivePress(pressedAt: timestamp, startedDictation: true, chordedWithOtherKey: false)
+                activePress = ActivePress(
+                    pressedAt: timestamp,
+                    isSingleModifier: isSingleModifier,
+                    startedDictation: true,
+                    chordedWithOtherKey: false
+                )
                 return .start
             }
 

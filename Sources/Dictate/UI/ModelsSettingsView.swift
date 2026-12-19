@@ -145,7 +145,10 @@ private struct ModelRowView: View {
             HStack(spacing: 8) {
                 if isSelected {
                     Label("Active", systemImage: "checkmark.circle.fill")
-                        .font(.callout.weight(.medium))
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.12), in: Capsule())
                         .foregroundStyle(.green)
                 } else {
                     Button("Use", action: onSelect)
@@ -165,9 +168,9 @@ private struct ModelRowView: View {
     private func badge(_ text: String, tint: Color) -> some View {
         Text(text)
             .font(.caption2.weight(.medium))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.14), in: Capsule())
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(tint.opacity(0.13), in: Capsule())
             .foregroundStyle(tint)
     }
 }

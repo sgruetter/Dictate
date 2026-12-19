@@ -47,10 +47,26 @@ struct DictationLanguageAndSettingsTests {
         let store = JSONSettingsStore(fileURL: tempDir.appendingPathComponent("settings.json"))
         #expect(store.load() == .default)
 
+        let externalKeyboard = KeyboardDevice(
+            name: "NuPhy Air75 V2",
+            isBuiltIn: false,
+            vendorID: 6_645,
+            productID: 12_870,
+            transport: "Bluetooth Low Energy"
+        )
         let custom = DictationSettings(
             selectedModelID: "whisper-small",
             languageCode: "de",
-            shortcut: .keyCombo(keyCode: 0x31, modifiers: [.option], keyLabel: "Space"),
+            shortcutBindings: [
+                ShortcutBinding(
+                    scope: .anyKeyboard,
+                    shortcut: .keyCombo(keyCode: 0x31, modifiers: [.option], keyLabel: "Space")
+                ),
+                ShortcutBinding(
+                    scope: .specific(externalKeyboard),
+                    shortcut: .keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18")
+                ),
+            ],
             shortcutMode: .hold,
             silenceAutoStop: .seconds30,
             modelUnloadDelay: .minutes5,
@@ -109,6 +125,101 @@ struct DictationLanguageAndSettingsTests {
         #expect(ShortcutDescriptor.normalizedModifiers([.function], forKeyCode: 0x7E).isEmpty)
         #expect(ShortcutDescriptor.normalizedModifiers([.option, .function], forKeyCode: 0x7E) == [.option])
         #expect(ShortcutDescriptor.normalizedModifiers([.function], forKeyCode: 0x31) == [.function])
+
+        // Bare function keys F1-F20 are allowed standalone with clean labels, while arrows/letters are rejected.
+        #expect(ShortcutDescriptor.functionKeyLabel(for: 0x7A) == "F1")
+        #expect(ShortcutDescriptor.functionKeyLabel(for: 0x4F) == "F18")
+        #expect(ShortcutDescriptor.functionKeyLabel(for: 0x5A) == "F20")
+        #expect(ShortcutDescriptor.isStandaloneAllowed(keyCode: 0x4F) == true)
+        #expect(ShortcutDescriptor.isStandaloneAllowed(keyCode: 0x7E) == false)
+        #expect(ShortcutDescriptor.isStandaloneAllowed(keyCode: 0x31) == false)
+        #expect(ShortcutDescriptor.keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18").displayString == "F18")
+    }
+
+    @Test(
+        "Legacy settings JSON with single shortcut migrates to Any Keyboard binding and preserves explicit empty list")
+    func legacyShortcutMigrationAndBindingSanitization() throws {
+        let legacyJSON = """
+            {
+              "selectedModelID": "parakeet-tdt-v3",
+              "shortcut": {
+                "singleModifier": {
+                  "_0": "function"
+                }
+              }
+            }
+            """
+        let legacyData = try #require(legacyJSON.data(using: .utf8))
+        let migrated = try JSONDecoder().decode(DictationSettings.self, from: legacyData)
+        #expect(migrated.shortcutBindings.count == 1)
+        #expect(migrated.shortcutBindings.first?.scope == .anyKeyboard)
+        #expect(migrated.shortcutBindings.first?.shortcut == .singleModifier(.function))
+
+        let emptyBindingsJSON = """
+            {
+              "shortcutBindings": []
+            }
+            """
+        let emptyData = try #require(emptyBindingsJSON.data(using: .utf8))
+        let decodedEmpty = try JSONDecoder().decode(DictationSettings.self, from: emptyData)
+        #expect(decodedEmpty.shortcutBindings.isEmpty)
+        #expect(decodedEmpty.primaryShortcutDisplayString == nil)
+
+        // Sanitization deduplicates identical (scope, shortcut) pairs and drops invalid bare typing keys.
+        let builtIn = KeyboardDevice(name: "Apple Internal Keyboard", isBuiltIn: true)
+        let sanitized = DictationSettings.sanitizeShortcutBindings([
+            ShortcutBinding(scope: .anyKeyboard, shortcut: .singleModifier(.rightOption)),
+            ShortcutBinding(scope: .anyKeyboard, shortcut: .singleModifier(.rightOption)),
+            ShortcutBinding(scope: .specific(builtIn), shortcut: .singleModifier(.rightOption)),
+            ShortcutBinding(scope: .anyKeyboard, shortcut: .keyCombo(keyCode: 0x00, modifiers: [], keyLabel: "A")),
+            ShortcutBinding(
+                scope: .anyKeyboard, shortcut: .keyCombo(keyCode: 0x4F, modifiers: [.function], keyLabel: "")),
+        ])
+        #expect(sanitized.count == 3)
+        #expect(sanitized[2].shortcut == .keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18"))
+
+        let summarySettings = DictationSettings(shortcutBindings: sanitized)
+        #expect(summarySettings.primaryShortcutDisplayString == "Right Option +2")
+    }
+
+    @Test("KeyboardDevice builds stable IDs for built-in and external keyboards")
+    func keyboardDeviceStableIdentifiers() {
+        let builtInA = KeyboardDevice(name: "Apple Internal Keyboard / Trackpad", isBuiltIn: true)
+        let builtInB = KeyboardDevice(name: "Built-in Keyboard", isBuiltIn: true)
+        #expect(builtInA.id == KeyboardDevice.builtInID)
+        #expect(builtInA.id == builtInB.id)
+
+        let extNoSerialA = KeyboardDevice(
+            name: "NuPhy Air75 V2-2",
+            isBuiltIn: false,
+            vendorID: 6_645,
+            productID: 12_870,
+            transport: "Bluetooth Low Energy"
+        )
+        let extNoSerialB = KeyboardDevice(
+            name: "NuPhy Air75 V2-2",
+            isBuiltIn: false,
+            vendorID: 6_645,
+            productID: 12_870,
+            transport: "USB"
+        )
+        #expect(extNoSerialA.id == extNoSerialB.id)
+
+        let extSerialA = KeyboardDevice(
+            name: "Magic Keyboard",
+            isBuiltIn: false,
+            vendorID: 76,
+            productID: 668,
+            serialNumber: "ABC-123"
+        )
+        let extSerialB = KeyboardDevice(
+            name: "Magic Keyboard",
+            isBuiltIn: false,
+            vendorID: 76,
+            productID: 668,
+            serialNumber: "XYZ-999"
+        )
+        #expect(extSerialA.id != extSerialB.id)
     }
 
     @Test("ModelStorageLayout rejects traversal variants and symlinks escaping Models directory")
