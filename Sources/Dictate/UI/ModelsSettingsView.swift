@@ -8,7 +8,7 @@ struct ModelsSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Language") {
+            Section {
                 if coordinator.activeModel.supportsLanguageHint {
                     Picker(
                         "Dictation language",
@@ -23,25 +23,20 @@ struct ModelsSettingsView: View {
                             Text(option.displayName).tag(option.code)
                         }
                     }
-                    Text("Selecting an explicit language improves accuracy for short phrases on Whisper models.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 } else if coordinator.activeModel.supportedLanguageCodes.count == 1 {
                     LabeledContent("Dictation language", value: coordinator.activeModel.languageBadge)
-                    Text("\(coordinator.activeModel.displayName) transcribes English only.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 } else {
-                    LabeledContent("Dictation language", value: "Auto-detected by model")
-                    Text(
-                        "\(coordinator.activeModel.displayName) automatically detects all \(coordinator.activeModel.supportedLanguageCodes.count) supported European languages. Select a Whisper model below to force a specific language or dictate in other languages."
-                    )
+                    LabeledContent("Dictation language", value: "Auto-detect")
+                }
+            } header: {
+                Text("Language")
+            } footer: {
+                Text(languageFooter)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                }
             }
 
-            Section("Local Speech Models") {
+            Section("Models") {
                 ForEach(SpeechModelCatalog.all) { model in
                     ModelRowView(
                         model: model,
@@ -66,6 +61,7 @@ struct ModelsSettingsView: View {
                         try? PrivateFileWriter.ensurePrivateDirectory(at: storageLayout.rootDirectory)
                         NSWorkspace.shared.activateFileViewerSelecting([storageLayout.rootDirectory])
                     }
+                    .controlSize(.small)
                 }
             }
         }
@@ -73,6 +69,17 @@ struct ModelsSettingsView: View {
         .task {
             await coordinator.refreshModelStatuses()
         }
+    }
+
+    private var languageFooter: String {
+        if coordinator.activeModel.supportsLanguageHint {
+            return "Pick a language for better accuracy on short phrases."
+        }
+        if coordinator.activeModel.supportedLanguageCodes.count == 1 {
+            return "\(coordinator.activeModel.displayName) transcribes English only."
+        }
+        return
+            "Auto-detects \(coordinator.activeModel.supportedLanguageCodes.count) European languages. Choose a Whisper model below to set a specific language."
     }
 }
 
@@ -87,24 +94,21 @@ private struct ModelRowView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(model.displayName)
                         .font(.headline)
 
-                    if model.isRecommended {
+                    if model.isRecommended, !isSelected {
                         badge("Recommended", tint: .accentColor)
                     }
 
-                    badge(model.languageBadge, tint: .secondary)
-                    badge("~\(model.approximateSizeMB) MB", tint: .secondary)
-
                     if status == .loaded {
-                        badge("In Memory", tint: .green)
+                        badge("Loaded", tint: .green)
                     }
                 }
 
-                Text(model.summary)
+                Text("\(model.languageBadge) · ~\(model.approximateSizeMB) MB · \(model.summary)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

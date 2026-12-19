@@ -153,29 +153,28 @@ struct ShortcutBindingRowView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(isCapturing ? "Press shortcut, modifier, or F1–F20…" : shortcut.displayString)
-                .font(.system(.callout, design: .rounded).weight(.medium))
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isCapturing ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(
-                            isCapturing ? Color.accentColor : Color.primary.opacity(0.14),
-                            lineWidth: isCapturing ? 1.5 : 0.75
-                        )
-                )
-                .animation(.easeOut(duration: 0.14), value: isCapturing)
-
-            Button(isCapturing ? "Cancel" : "Record") {
-                onToggleCapture()
+            Button(action: onToggleCapture) {
+                Text(isCapturing ? "Press shortcut (Esc to cancel)…" : shortcut.displayString)
+                    .font(.system(.callout, design: .rounded).weight(.medium))
+                    .foregroundStyle(isCapturing ? Color.accentColor : Color.primary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isCapturing ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                isCapturing ? Color.accentColor : Color.primary.opacity(0.14),
+                                lineWidth: isCapturing ? 1.5 : 0.75
+                            )
+                    )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.plain)
+            .animation(.easeOut(duration: 0.14), value: isCapturing)
+            .help(isCapturing ? "Press Esc or click to cancel" : "Click to record a new shortcut")
 
             Menu {
                 ForEach(ShortcutPreset.all, id: \.title) { preset in
@@ -186,14 +185,13 @@ struct ShortcutBindingRowView: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
             .help("Choose a preset shortcut")
 
-            Button(role: .destructive) {
-                onRemove()
-            } label: {
+            Button(role: .destructive, action: onRemove) {
                 Image(systemName: "minus.circle.fill")
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)

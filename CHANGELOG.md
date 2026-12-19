@@ -4,6 +4,17 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-19
+
+### Changed
+
+- Reorganized Settings with a dedicated `Shortcuts` sidebar tab, clickable shortcut pills that record directly without a separate `Record` button, shorter section guidance, and automatic background refresh with all manual Refresh buttons removed.
+
+### Fixed
+
+- Fixed the Settings titlebar scrolling overlap by using `NSHostingController` and a visible unified toolbar backdrop.
+- Fixed Vocabulary replacement text-field alignment inside the grouped form and prevented clipping of the sidebar status footer.
+
 ## [0.2.2] - 2026-12-19
 
 ### Changed
@@ -42,6 +53,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Privacy-first clipboard insertion with restoration, transient pasteboard markers, Secure Input detection, and opt-in recent transcript history.
 - Signed and double-notarized DMG packaging via GitHub Actions.
 
+[0.2.3]: https://github.com/sgruetter/dictate/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/sgruetter/dictate/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/sgruetter/dictate/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sgruetter/dictate/compare/v0.1.0...v0.2.0

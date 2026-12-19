@@ -26,30 +26,28 @@ struct SettingsView: View {
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 190, ideal: 205, max: 235)
+            .navigationSplitViewColumnWidth(min: 185, ideal: 200, max: 230)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 SidebarStatusFooter(coordinator: coordinator)
             }
         } detail: {
             detailContent
                 .navigationTitle(coordinator.selectedSettingsTab.displayName)
-                .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            Task {
-                                await coordinator.refreshEnvironment()
-                            }
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }
-                        .help("Refresh permissions, connected devices, and models")
-                    }
-                }
+                .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         }
         .frame(minWidth: 700, minHeight: 500)
         .task {
             await coordinator.refreshEnvironment()
             coordinator.probeForUpdatesIfNeeded()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else {
+                    break
+                }
+                if !coordinator.isRecordingShortcut {
+                    await coordinator.refreshEnvironment()
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task {
@@ -64,6 +62,8 @@ struct SettingsView: View {
         switch coordinator.selectedSettingsTab {
         case .general:
             GeneralSettingsTab(coordinator: coordinator)
+        case .shortcuts:
+            ShortcutsSettingsTab(coordinator: coordinator)
         case .models:
             ModelsSettingsView(coordinator: coordinator)
         case .vocabulary:
@@ -101,6 +101,8 @@ private struct SidebarRowView: View {
         switch tab {
         case .general:
             return "gearshape.fill"
+        case .shortcuts:
+            return "command"
         case .models:
             return "waveform"
         case .vocabulary:
@@ -114,6 +116,8 @@ private struct SidebarRowView: View {
         switch tab {
         case .general:
             return .gray
+        case .shortcuts:
+            return .indigo
         case .models:
             return .blue
         case .vocabulary:
@@ -147,9 +151,11 @@ private struct SidebarStatusFooter: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 12)
-        .padding(.top, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 16)
     }
 
     private var statusColor: Color {
@@ -226,210 +232,29 @@ private struct PermissionCalloutView: View {
 
 private struct GeneralSettingsTab: View {
     let coordinator: DictationCoordinator
-    @State private var recordingBindingID: UUID?
-    @State private var captureParser = ShortcutCaptureParser()
-    @State private var eventMonitor: Any?
-    @State private var suspendSyncTask: Task<Void, Never>?
-    @State private var shortcutFeedback: String?
 
     var body: some View {
         Form {
-            Section("Shortcuts") {
-                if !coordinator.permissions.accessibilityGranted {
-                    PermissionCalloutView(
-                        title: "Accessibility permission is required",
-                        message:
-                            "Global shortcuts cannot trigger until Accessibility is granted for Dictate in System Settings.",
-                        actionTitle: "Grant"
-                    ) {
-                        Task {
-                            await coordinator.requestAccessibilityPermission()
-                            await coordinator.openAccessibilitySettings()
+            Section("Audio") {
+                Picker(
+                    "Microphone",
+                    selection: Binding(
+                        get: { coordinator.settings.selectedMicrophoneUID ?? "" },
+                        set: { uid in
+                            coordinator.updateSettings { $0.selectedMicrophoneUID = uid.isEmpty ? nil : uid }
                         }
+                    )
+                ) {
+                    Text("System Default").tag("")
+                    ForEach(coordinator.availableMicrophones) { mic in
+                        Text(mic.isDefault ? "\(mic.name) (Default)" : mic.name).tag(mic.uid)
                     }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Picker(
-                        "Shortcut mode",
-                        selection: Binding(
-                            get: { coordinator.settings.shortcutMode },
-                            set: { mode in
-                                coordinator.updateSettings { $0.shortcutMode = mode }
-                            }
-                        )
-                    ) {
-                        ForEach(ShortcutTriggerMode.allCases, id: \.self) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
+                    if let savedUID = coordinator.settings.selectedMicrophoneUID,
+                        !savedUID.isEmpty,
+                        !coordinator.availableMicrophones.contains(where: { $0.uid == savedUID })
+                    {
+                        Text("Unavailable Microphone").tag(savedUID)
                     }
-                    .pickerStyle(.segmented)
-
-                    Text(coordinator.settings.shortcutMode.summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Default (Any Keyboard)")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Button {
-                            addBinding(for: .anyKeyboard)
-                        } label: {
-                            Label("Add", systemImage: "plus")
-                        }
-                        .controlSize(.small)
-                        .disabled(coordinator.settings.shortcutBindings.count >= DictationSettings.maxShortcutBindings)
-                    }
-
-                    if coordinator.settings.anyKeyboardBindings.isEmpty {
-                        Text("No default shortcut. Keyboards without specific rules below will not start dictation.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(coordinator.settings.anyKeyboardBindings) { binding in
-                            HStack {
-                                Label("Any Keyboard", systemImage: "keyboard")
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                ShortcutBindingRowView(
-                                    shortcut: binding.shortcut,
-                                    isCapturing: recordingBindingID == binding.id,
-                                    onToggleCapture: { toggleRecording(for: binding.id) },
-                                    onSelectPreset: { applyShortcut($0, to: binding.id) },
-                                    onRemove: { removeBinding(id: binding.id) }
-                                )
-                            }
-                        }
-                        Text("Used for any keyboard that does not have specific shortcuts configured below.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Per-Keyboard Shortcuts")
-                            .font(.subheadline.weight(.semibold))
-
-                        Spacer()
-
-                        Menu {
-                            if coordinator.availableKeyboards.isEmpty {
-                                Text("No keyboards detected")
-                            } else {
-                                ForEach(coordinator.availableKeyboards) { keyboard in
-                                    Button(keyboardMenuTitle(keyboard)) {
-                                        addBinding(for: .specific(keyboard))
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label("Add for Keyboard", systemImage: "plus")
-                        }
-                        .controlSize(.small)
-                        .fixedSize()
-                        .disabled(
-                            coordinator.availableKeyboards.isEmpty
-                                || coordinator.settings.shortcutBindings.count >= DictationSettings.maxShortcutBindings
-                        )
-
-                        Button {
-                            Task {
-                                await coordinator.refreshEnvironment()
-                            }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .controlSize(.small)
-                        .help("Refresh connected keyboards and permissions")
-                    }
-
-                    if coordinator.needsInputMonitoringPermission {
-                        PermissionCalloutView(
-                            title: "Input Monitoring permission is required",
-                            message:
-                                "Per-keyboard shortcuts are paused until Input Monitoring is granted. Default (Any Keyboard) shortcuts remain active.",
-                            actionTitle: "Grant"
-                        ) {
-                            Task {
-                                await coordinator.requestInputMonitoringPermission()
-                                await coordinator.openInputMonitoringSettings()
-                            }
-                        }
-                    }
-
-                    if coordinator.settings.keyboardSpecificBindings.isEmpty {
-                        Text(
-                            "Add shortcuts for specific internal or external keyboards. Multiple shortcuts can target the same keyboard."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(coordinator.settings.keyboardSpecificBindings) { binding in
-                            HStack(spacing: 10) {
-                                keyboardPicker(for: binding)
-                                    .frame(minWidth: 165, maxWidth: 230)
-
-                                Spacer(minLength: 4)
-
-                                ShortcutBindingRowView(
-                                    shortcut: binding.shortcut,
-                                    isCapturing: recordingBindingID == binding.id,
-                                    onToggleCapture: { toggleRecording(for: binding.id) },
-                                    onSelectPreset: { applyShortcut($0, to: binding.id) },
-                                    onRemove: { removeBinding(id: binding.id) }
-                                )
-                            }
-                        }
-
-                        Text("When a keyboard has shortcuts here, Default (Any Keyboard) shortcuts do not fire on it.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let feedback = shortcutFeedback {
-                        Text(feedback)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }
-
-            Section("Audio & Memory") {
-                HStack {
-                    Picker(
-                        "Microphone",
-                        selection: Binding(
-                            get: { coordinator.settings.selectedMicrophoneUID ?? "" },
-                            set: { uid in
-                                coordinator.updateSettings { $0.selectedMicrophoneUID = uid.isEmpty ? nil : uid }
-                            }
-                        )
-                    ) {
-                        Text("System Default").tag("")
-                        ForEach(coordinator.availableMicrophones) { mic in
-                            Text(mic.isDefault ? "\(mic.name) (Default)" : mic.name).tag(mic.uid)
-                        }
-                        if let savedUID = coordinator.settings.selectedMicrophoneUID,
-                            !savedUID.isEmpty,
-                            !coordinator.availableMicrophones.contains(where: { $0.uid == savedUID })
-                        {
-                            Text("Unavailable Microphone").tag(savedUID)
-                        }
-                    }
-
-                    Button {
-                        Task {
-                            await coordinator.refreshEnvironment()
-                        }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .controlSize(.small)
-                    .help("Refresh microphones")
                 }
 
                 Picker(
@@ -446,6 +271,28 @@ private struct GeneralSettingsTab: View {
                     }
                 }
 
+                Toggle(
+                    "Play start and stop sounds",
+                    isOn: Binding(
+                        get: { coordinator.settings.playSounds },
+                        set: { enabled in
+                            coordinator.updateSettings { $0.playSounds = enabled }
+                        }
+                    )
+                )
+            }
+
+            Section {
+                Toggle(
+                    "Launch Dictate at login",
+                    isOn: Binding(
+                        get: { coordinator.settings.launchAtLogin },
+                        set: { enabled in
+                            coordinator.updateSettings { $0.launchAtLogin = enabled }
+                        }
+                    )
+                )
+
                 Picker(
                     "Unload idle model",
                     selection: Binding(
@@ -461,43 +308,20 @@ private struct GeneralSettingsTab: View {
                 }
 
                 Toggle(
-                    "Play start and stop sound effects",
+                    "Save transcript history across restarts",
                     isOn: Binding(
-                        get: { coordinator.settings.playSounds },
+                        get: { coordinator.settings.persistRecentTranscripts },
                         set: { enabled in
-                            coordinator.updateSettings { $0.playSounds = enabled }
+                            coordinator.updateSettings { $0.persistRecentTranscripts = enabled }
                         }
                     )
                 )
-            }
-
-            Section("Startup & Privacy") {
-                Toggle(
-                    "Launch Dictate at login",
-                    isOn: Binding(
-                        get: { coordinator.settings.launchAtLogin },
-                        set: { enabled in
-                            coordinator.updateSettings { $0.launchAtLogin = enabled }
-                        }
-                    )
-                )
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle(
-                        "Save recent transcripts across restarts",
-                        isOn: Binding(
-                            get: { coordinator.settings.persistRecentTranscripts },
-                            set: { enabled in
-                                coordinator.updateSettings { $0.persistRecentTranscripts = enabled }
-                            }
-                        )
-                    )
-                    Text(
-                        "Off by default. Stores up to 10 recent transcripts locally with owner-only file permissions. Turning this off deletes the saved file."
-                    )
+            } header: {
+                Text("System & Privacy")
+            } footer: {
+                Text("Stores up to 10 transcripts locally when enabled. Turning this off deletes saved history.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                }
             }
 
             Section("Updates") {
@@ -564,12 +388,6 @@ private struct GeneralSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .onDisappear {
-            stopRecording()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            stopRecording()
-        }
     }
 
     private var appVersionSummary: String {
@@ -588,6 +406,180 @@ private struct GeneralSettingsTab: View {
             return "Last checked \(formatted)."
         }
         return nil
+    }
+}
+
+private struct ShortcutsSettingsTab: View {
+    let coordinator: DictationCoordinator
+    @State private var recordingBindingID: UUID?
+    @State private var captureParser = ShortcutCaptureParser()
+    @State private var eventMonitor: Any?
+    @State private var suspendSyncTask: Task<Void, Never>?
+    @State private var shortcutFeedback: String?
+
+    var body: some View {
+        Form {
+            if !coordinator.permissions.accessibilityGranted {
+                Section {
+                    PermissionCalloutView(
+                        title: "Accessibility permission required",
+                        message: "Global shortcuts cannot trigger until Accessibility is granted in System Settings.",
+                        actionTitle: "Grant"
+                    ) {
+                        Task {
+                            await coordinator.requestAccessibilityPermission()
+                            await coordinator.openAccessibilitySettings()
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Picker(
+                    "Mode",
+                    selection: Binding(
+                        get: { coordinator.settings.shortcutMode },
+                        set: { mode in
+                            coordinator.updateSettings { $0.shortcutMode = mode }
+                        }
+                    )
+                ) {
+                    ForEach(ShortcutTriggerMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Trigger Mode")
+            } footer: {
+                Text("\(coordinator.settings.shortcutMode.summary) Press Escape anytime to cancel.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                if coordinator.settings.anyKeyboardBindings.isEmpty {
+                    Text("No default shortcut. Keyboards without specific rules below will not start dictation.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(coordinator.settings.anyKeyboardBindings) { binding in
+                        HStack {
+                            Label("Any Keyboard", systemImage: "keyboard")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            ShortcutBindingRowView(
+                                shortcut: binding.shortcut,
+                                isCapturing: recordingBindingID == binding.id,
+                                onToggleCapture: { toggleRecording(for: binding.id) },
+                                onSelectPreset: { applyShortcut($0, to: binding.id) },
+                                onRemove: { removeBinding(id: binding.id) }
+                            )
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Any Keyboard")
+                    Spacer()
+                    Button {
+                        addBinding(for: .anyKeyboard)
+                    } label: {
+                        Label("Add", systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    .disabled(coordinator.settings.shortcutBindings.count >= DictationSettings.maxShortcutBindings)
+                }
+            } footer: {
+                if !coordinator.settings.anyKeyboardBindings.isEmpty {
+                    Text("Click a shortcut to record a new key. Used on keyboards without specific rules below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                if coordinator.needsInputMonitoringPermission {
+                    PermissionCalloutView(
+                        title: "Input Monitoring permission required",
+                        message:
+                            "Per-keyboard shortcuts are paused until Input Monitoring is granted. Any Keyboard shortcuts still work.",
+                        actionTitle: "Grant"
+                    ) {
+                        Task {
+                            await coordinator.requestInputMonitoringPermission()
+                            await coordinator.openInputMonitoringSettings()
+                        }
+                    }
+                }
+
+                if coordinator.settings.keyboardSpecificBindings.isEmpty {
+                    Text("Assign dedicated shortcuts to specific internal or external keyboards.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(coordinator.settings.keyboardSpecificBindings) { binding in
+                        HStack(spacing: 12) {
+                            keyboardPicker(for: binding)
+                                .frame(maxWidth: 230, alignment: .leading)
+
+                            Spacer(minLength: 8)
+
+                            ShortcutBindingRowView(
+                                shortcut: binding.shortcut,
+                                isCapturing: recordingBindingID == binding.id,
+                                onToggleCapture: { toggleRecording(for: binding.id) },
+                                onSelectPreset: { applyShortcut($0, to: binding.id) },
+                                onRemove: { removeBinding(id: binding.id) }
+                            )
+                        }
+                    }
+                }
+
+                if let feedback = shortcutFeedback {
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } header: {
+                HStack {
+                    Text("Per-Keyboard")
+                    Spacer()
+                    Menu {
+                        if coordinator.availableKeyboards.isEmpty {
+                            Text("No keyboards detected")
+                        } else {
+                            ForEach(coordinator.availableKeyboards) { keyboard in
+                                Button(keyboardMenuTitle(keyboard)) {
+                                    addBinding(for: .specific(keyboard))
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Add for Keyboard", systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(
+                        coordinator.availableKeyboards.isEmpty
+                            || coordinator.settings.shortcutBindings.count >= DictationSettings.maxShortcutBindings
+                    )
+                }
+            } footer: {
+                if !coordinator.settings.keyboardSpecificBindings.isEmpty {
+                    Text("Keyboards listed here ignore Any Keyboard shortcuts.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onDisappear {
+            stopRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            stopRecording()
+        }
     }
 
     private func keyboardMenuTitle(_ keyboard: KeyboardDevice) -> String {
@@ -617,6 +609,7 @@ private struct GeneralSettingsTab: View {
             }
         }
         .labelsHidden()
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func addBinding(for scope: KeyboardScope) {
@@ -627,7 +620,7 @@ private struct GeneralSettingsTab: View {
                 existing: coordinator.settings.shortcutBindings
             )
         else {
-            shortcutFeedback = "Record a custom shortcut after removing or editing an existing one."
+            shortcutFeedback = "Edit or remove an existing shortcut before adding another."
             return
         }
 
@@ -766,12 +759,12 @@ private struct PermissionsSettingsTab: View {
 
     var body: some View {
         Form {
-            Section("Required Permissions") {
+            Section("Required") {
                 PermissionRowView(
                     icon: "mic.fill",
                     iconColor: .pink,
                     title: "Microphone",
-                    description: "Captures speech locally for on-device transcription. Audio never leaves this Mac.",
+                    description: "Captures your voice locally for on-device transcription.",
                     badgeText: coordinator.permissions.microphone == .granted ? "Granted" : "Not Granted",
                     badgeIcon: coordinator.permissions.microphone == .granted
                         ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
@@ -791,7 +784,7 @@ private struct PermissionsSettingsTab: View {
                     icon: "accessibility",
                     iconColor: .blue,
                     title: "Accessibility",
-                    description: "Required for global shortcuts and pasting transcribed text at your cursor.",
+                    description: "Enables global shortcuts and pastes text at your cursor.",
                     badgeText: coordinator.permissions.accessibilityGranted ? "Granted" : "Not Granted",
                     badgeIcon: coordinator.permissions.accessibilityGranted
                         ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
@@ -810,8 +803,7 @@ private struct PermissionsSettingsTab: View {
                     icon: "keyboard.fill",
                     iconColor: .indigo,
                     title: "Input Monitoring",
-                    description:
-                        "Required only when per-keyboard shortcuts are configured, to identify which keyboard sent a keystroke.",
+                    description: "Identifies which keyboard pressed a shortcut. Only needed for per-keyboard rules.",
                     badgeText: inputMonitoringBadgeText,
                     badgeIcon: inputMonitoringBadgeIcon,
                     badgeColor: inputMonitoringBadgeColor,
@@ -823,9 +815,9 @@ private struct PermissionsSettingsTab: View {
                     }
                 }
             } header: {
-                Text("Per-Keyboard Shortcuts")
+                Text("Optional")
             } footer: {
-                Text("Permission status updates automatically when you return to Dictate from System Settings.")
+                Text("Status updates automatically when you return from System Settings.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

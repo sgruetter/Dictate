@@ -41,7 +41,7 @@
 
 Dictate automatically downloads and prepares **Parakeet TDT v3** on first use. After that, press your shortcut anywhere and start talking.
 
-> Want separate keys for an external keyboard? Open **Settings -> General -> Shortcuts** and add rules under **Per-Keyboard Shortcuts**. macOS Input Monitoring is requested only when you add keyboard-specific shortcuts.
+> Want separate keys for an external keyboard? Open **Settings -> Shortcuts** and add rules under **Per-Keyboard**. macOS Input Monitoring is requested only when you add keyboard-specific shortcuts.
 
 ---
 

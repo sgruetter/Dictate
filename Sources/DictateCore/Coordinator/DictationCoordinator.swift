@@ -102,6 +102,7 @@ public struct RecentTranscript: Identifiable, Codable, Equatable, Sendable {
 
 public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
+    case shortcuts
     case models
     case vocabulary
     case permissions
@@ -112,6 +113,8 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable 
         switch self {
         case .general:
             return "General"
+        case .shortcuts:
+            return "Shortcuts"
         case .models:
             return "Models"
         case .vocabulary:
@@ -251,10 +254,22 @@ public final class DictationCoordinator {
 
     public func refreshEnvironment() async {
         let previousInputMonitoring = permissions.inputMonitoringGranted
-        permissions = await dependencies.permissions.currentPermissions()
-        updateCapabilities = await dependencies.softwareUpdater.capabilities()
-        availableMicrophones = await dependencies.audioCapture.availableInputDevices()
-        availableKeyboards = await dependencies.shortcutMonitor.availableKeyboards()
+        let nextPermissions = await dependencies.permissions.currentPermissions()
+        if permissions != nextPermissions {
+            permissions = nextPermissions
+        }
+        let nextUpdateCapabilities = await dependencies.softwareUpdater.capabilities()
+        if updateCapabilities != nextUpdateCapabilities {
+            updateCapabilities = nextUpdateCapabilities
+        }
+        let nextMicrophones = await dependencies.audioCapture.availableInputDevices()
+        if availableMicrophones != nextMicrophones {
+            availableMicrophones = nextMicrophones
+        }
+        let nextKeyboards = await dependencies.shortcutMonitor.availableKeyboards()
+        if availableKeyboards != nextKeyboards {
+            availableKeyboards = nextKeyboards
+        }
         if permissions.inputMonitoringGranted != previousInputMonitoring {
             await dependencies.shortcutMonitor.updateBindings(settings.shortcutBindings)
         }
@@ -266,7 +281,10 @@ public final class DictationCoordinator {
             if downloadTasks[model.id] != nil {
                 continue
             }
-            modelStatuses[model.id] = await dependencies.speechEngine.status(for: model)
+            let nextStatus = await dependencies.speechEngine.status(for: model)
+            if modelStatuses[model.id] != nextStatus {
+                modelStatuses[model.id] = nextStatus
+            }
         }
     }
 

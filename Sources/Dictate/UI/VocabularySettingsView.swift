@@ -8,9 +8,9 @@ struct VocabularySettingsView: View {
 
     var body: some View {
         Form {
-            Section("Filler Words") {
+            Section {
                 Toggle(
-                    "Remove spoken filler words",
+                    "Remove filler words",
                     isOn: Binding(
                         get: { coordinator.settings.removeFillerWords },
                         set: { value in
@@ -18,23 +18,42 @@ struct VocabularySettingsView: View {
                         }
                     )
                 )
-                Text("Removes standalone fillers such as \"um\", \"uh\", \"hmm\", and \"ähm\" before pasting.")
+            } header: {
+                Text("Filler Words")
+            } footer: {
+                Text("Strips standalone fillers such as \"um\", \"uh\", and \"ähm\" before pasting.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Custom Vocabulary") {
+            Section("Replacements") {
                 HStack(spacing: 8) {
-                    TextField("Spoken phrase (e.g. swift pm)", text: $spokenDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            addEntry()
-                        }
-                    TextField("Exact spelling (e.g. SwiftPM)", text: $replacementDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            addEntry()
-                        }
+                    TextField(
+                        "Spoken phrase",
+                        text: $spokenDraft,
+                        prompt: Text("Spoken (e.g. swift pm)")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        addEntry()
+                    }
+
+                    Image(systemName: "arrow.right")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+
+                    TextField(
+                        "Exact spelling",
+                        text: $replacementDraft,
+                        prompt: Text("Replacement (e.g. SwiftPM)")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        addEntry()
+                    }
+
                     Button("Add") {
                         addEntry()
                     }
@@ -44,14 +63,9 @@ struct VocabularySettingsView: View {
                 }
 
                 if coordinator.settings.vocabulary.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Custom Vocabulary", systemImage: "text.book.closed")
-                            .font(.subheadline.weight(.medium))
-                    } description: {
-                        Text("Add project names, acronyms, or exact spellings to replace after transcription.")
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
+                    Text("No replacements yet. Add names, acronyms, or technical terms to keep their exact spelling.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
                     ForEach(coordinator.settings.vocabulary) { entry in
                         HStack {
