@@ -38,6 +38,10 @@ if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
     exit 1
 fi
 
+RELEASE_NOTES_FILE="$(mktemp)"
+trap 'rm -f "$RELEASE_NOTES_FILE"' EXIT
+"$ROOT_DIR/scripts/check-changelog.sh" --extract "$CLEAN_VERSION" > "$RELEASE_NOTES_FILE"
+
 echo "Running full verification suite..."
 make -C "$ROOT_DIR" check
 
@@ -64,6 +68,6 @@ echo "Publishing GitHub Release $TAG_NAME..."
 gh release create "$TAG_NAME" \
     "${RELEASE_FILES[@]}" \
     --title "Dictate $TAG_NAME" \
-    --generate-notes
+    --notes-file "$RELEASE_NOTES_FILE"
 
 echo "Published GitHub Release $TAG_NAME."

@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SWIFT_FORMAT := xcrun swift-format
 FORMAT_TARGETS := Sources Tests Package.swift
 
-.PHONY: build release test format format-check lint check bundle install dmg release-github clean
+.PHONY: build release test format format-check lint changelog-check check bundle install dmg release-github clean
 
 build:
 	swift build
@@ -29,7 +29,10 @@ format-check:
 lint:
 	$(SWIFT_FORMAT) lint --configuration .swift-format --strict --recursive $(FORMAT_TARGETS)
 
-check: format-check lint test build
+changelog-check:
+	./scripts/check-changelog.sh
+
+check: format-check lint changelog-check test build
 
 bundle:
 	./scripts/bundle-app.sh

@@ -4,7 +4,7 @@
 
 ## Automated GitHub Releases (Recommended)
 
-Pushing a semantic version tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [.github/workflows/release.yml](../.github/workflows/release.yml) on `macos-26` (`arm64`). The workflow runs `make check`, imports your `Developer ID Application` certificate into an isolated temporary keychain, signs and double-notarizes both `Dictate.app` and `Dictate-<version>-arm64.dmg`, verifies Gatekeeper (`spctl --assess`), generates `Dictate-<version>-arm64.dmg.sha256`, deletes temporary credentials, and publishes the GitHub Release.
+Before tagging a release, move the entries under `## [Unreleased]` in [CHANGELOG.md](../CHANGELOG.md) into a dated `## [X.Y.Z] - YYYY-MM-DD` section and update `CFBundleShortVersionString` in `Config/Info.plist`. Pushing a semantic version tag (`git tag v0.2.0 && git push origin v0.2.0`) triggers [.github/workflows/release.yml](../.github/workflows/release.yml) on `macos-26` (`arm64`). The workflow validates `CHANGELOG.md` via `scripts/check-changelog.sh` and extracts that version's release notes, runs `make check`, imports your `Developer ID Application` certificate into an isolated temporary keychain, signs and double-notarizes both `Dictate.app` and `Dictate-<version>-arm64.dmg`, verifies Gatekeeper (`spctl --assess`), generates `Dictate-<version>-arm64.dmg.sha256` and signed `appcast.xml`, deletes temporary credentials, and publishes the GitHub Release.
 
 Configure these repository secrets under **Settings -> Secrets and variables -> Actions**:
 

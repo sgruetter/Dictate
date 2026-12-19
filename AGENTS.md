@@ -15,7 +15,8 @@
 - Keep all targets in Swift 6 language mode with warnings treated as errors (`Package.swift`) and strict `swift-format` lint rules (`.swift-format`).
 - Keep `FluidAudio` configured with `traits: []` unless a new feature explicitly requires TTS, diarization, or `NemoTextProcessing`.
 - Store user-downloaded models only under `~/Library/Application Support/Dictate/Models` and never commit signing identities, credentials, or model weights.
+- Keep `CHANGELOG.md` updated under `## [Unreleased]` for user-visible changes, and move those entries into a dated `## [X.Y.Z] - YYYY-MM-DD` section before bumping `CFBundleShortVersionString` or tagging a release.
 
 ## Verification
 
-Run `make check` before finishing any change. It runs format verification, strict `swift-format` linting, the full `DictateCoreTests` suite, and a full debug build. Run `make format` to apply formatting fixes.
+Run `make check` before finishing any change. It runs format verification, strict `swift-format` linting, `CHANGELOG.md` validation (`scripts/check-changelog.sh`), the full `DictateCoreTests` suite, and a full debug build. Run `make format` to apply formatting fixes.

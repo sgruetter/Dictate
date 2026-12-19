@@ -51,6 +51,10 @@ jobs:
           echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
           echo "APP_VERSION=$CLEAN_VERSION" >> "$GITHUB_ENV"
 
+      - name: Validate CHANGELOG.md and extract release notes
+        run: |
+          ./scripts/check-changelog.sh --extract "$APP_VERSION" > "$RUNNER_TEMP/release-notes.md"
+
       - name: Run full verification suite
         run: make check
 
@@ -137,5 +141,5 @@ jobs:
         with:
           tag_name: ${{ env.TAG_NAME }}
           name: Dictate ${{ env.TAG_NAME }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
           files: ${{ steps.appcast.outputs.files }}
