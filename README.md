@@ -44,7 +44,7 @@ Dictate downloads and prepares **Whisper Large v3 Turbo** automatically on first
 - **Minimal network access.** No telemetry, analytics, or crash reporting. Dictate connects online only to download open-source models from Hugging Face (into `~/Library/Application Support/Dictate/Models`) and to check GitHub Releases for signed updates (configurable in **Settings -> About**).
 - **On-demand permissions.** Microphone and Accessibility are requested only when dictation starts; optional Input Monitoring is requested only if you add per-keyboard shortcuts.
 - **Clipboard safety.** Pasting restores prior clipboard contents, marks temporary writes as transient, skips concealed password-manager items, and refuses to paste during macOS Secure Input.
-- **Optional local history.** The last 10 transcripts stay in memory unless you enable saving them locally (`0600` permissions, deleted immediately when turned off or cleared).
+- **Optional local history.** Transcript history defaults to 10 entries in memory, can be set to **Off** so nothing is retained after pasting (or up to 1,000 entries), and is only written to disk if you opt in (`0600` permissions, deleted immediately when turned off or cleared).
 
 ---
 
@@ -53,7 +53,7 @@ Dictate downloads and prepares **Whisper Large v3 Turbo** automatically on first
 Requires macOS 15+ on Apple Silicon and Xcode with Swift 6.2 or newer:
 
 ```bash
-make check    # Format check, strict lint, unit tests, and debug build
+make check    # Format check, strict lint, changelog check, unit tests, and debug build
 make install  # Build, sign, and install to /Applications/Dictate.app
 make dmg      # Build a versioned .dmg and SHA-256 checksum
 ```
