@@ -8,10 +8,9 @@ struct ModelsSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
+            Section("Language") {
                 if coordinator.activeModel.supportsLanguageHint {
                     Picker(
-                        "Dictation language",
                         selection: Binding(
                             get: { coordinator.settings.languageCode },
                             set: { code in
@@ -22,18 +21,22 @@ struct ModelsSettingsView: View {
                         ForEach(DictationLanguage.selectableOptions(for: coordinator.activeModel)) { option in
                             Text(option.displayName).tag(option.code)
                         }
+                    } label: {
+                        Text("Dictation language")
+                        Text(languageSubtitle)
                     }
-                } else if coordinator.activeModel.supportedLanguageCodes.count == 1 {
-                    LabeledContent("Dictation language", value: coordinator.activeModel.languageBadge)
                 } else {
-                    LabeledContent("Dictation language", value: "Auto-detect")
+                    LabeledContent {
+                        Text(
+                            coordinator.activeModel.supportedLanguageCodes.count == 1
+                                ? coordinator.activeModel.languageBadge
+                                : "Auto-detect"
+                        )
+                    } label: {
+                        Text("Dictation language")
+                        Text(languageSubtitle)
+                    }
                 }
-            } header: {
-                Text("Language")
-            } footer: {
-                Text(languageFooter)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("Models") {
@@ -71,7 +74,7 @@ struct ModelsSettingsView: View {
         }
     }
 
-    private var languageFooter: String {
+    private var languageSubtitle: String {
         if coordinator.activeModel.supportsLanguageHint {
             return "Pick a language for better accuracy on short phrases."
         }
@@ -79,7 +82,7 @@ struct ModelsSettingsView: View {
             return "\(coordinator.activeModel.displayName) transcribes English only."
         }
         return
-            "Auto-detects \(coordinator.activeModel.supportedLanguageCodes.count) European languages. Choose a Whisper model below to set a specific language."
+            "Auto-detects \(coordinator.activeModel.supportedLanguageCodes.count) European languages. Choose a Whisper or Cohere model below to set a specific language."
     }
 }
 
@@ -143,6 +146,15 @@ private struct ModelRowView: View {
                     .frame(width: 34, alignment: .trailing)
                 Button("Cancel", action: onCancelDownload)
                     .controlSize(.small)
+            }
+
+        case .preparing:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Preparing…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
         case .downloaded, .loaded:

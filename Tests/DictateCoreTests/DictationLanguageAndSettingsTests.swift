@@ -4,15 +4,23 @@ import Testing
 
 @Suite("DictationLanguage and Settings")
 struct DictationLanguageAndSettingsTests {
-    @Test("Parakeet ignores explicit language hint while Whisper forwards supported code")
+    @Test("Parakeet ignores explicit language hint while Whisper and Cohere forward supported codes")
     func engineHintRespectsModelCapabilities() throws {
         let parakeet = try #require(SpeechModelCatalog.model(for: "parakeet-tdt-v3"))
+        let parakeetUltra = try #require(SpeechModelCatalog.model(for: "parakeet-ultra"))
         let whisper = try #require(SpeechModelCatalog.model(for: "whisper-large-v3-turbo"))
+        let cohere = try #require(SpeechModelCatalog.model(for: "cohere-transcribe-2-nano"))
 
+        #expect(SpeechModelCatalog.defaultModelID == "whisper-large-v3-turbo")
+        #expect(SpeechModelCatalog.recommendedModel.id == "whisper-large-v3-turbo")
         #expect(DictationLanguage.engineHint(for: parakeet, selectedCode: "de") == nil)
+        #expect(DictationLanguage.engineHint(for: parakeetUltra, selectedCode: "de") == nil)
         #expect(DictationLanguage.engineHint(for: whisper, selectedCode: "de") == "de")
         #expect(DictationLanguage.engineHint(for: whisper, selectedCode: "auto") == nil)
         #expect(DictationLanguage.engineHint(for: whisper, selectedCode: "invalid-lang") == nil)
+        #expect(DictationLanguage.engineHint(for: cohere, selectedCode: "de") == "de")
+        #expect(DictationLanguage.engineHint(for: cohere, selectedCode: "sv") == nil)
+        #expect(DictationLanguage.engineHint(for: cohere, selectedCode: "auto") == nil)
     }
 
     @Test("Resilient settings decode falls back cleanly on unknown model or invalid enum values")
@@ -35,6 +43,9 @@ struct DictationLanguageAndSettingsTests {
         #expect(decoded.silenceAutoStop == .seconds60)
         #expect(decoded.modelUnloadDelay == .minutes15)
         #expect(decoded.playSounds == false)
+        #expect(decoded.autoPunctuateSentences == true)
+        #expect(decoded.spokenFormattingCommands == true)
+        #expect(decoded.appendTrailingSpace == true)
         #expect(decoded.persistRecentTranscripts == false)
     }
 
@@ -72,6 +83,9 @@ struct DictationLanguageAndSettingsTests {
             modelUnloadDelay: .minutes5,
             playSounds: true,
             removeFillerWords: false,
+            autoPunctuateSentences: false,
+            spokenFormattingCommands: false,
+            appendTrailingSpace: false,
             vocabulary: [VocabularyEntry(spoken: "dictate", replacement: "Dictate")],
             selectedMicrophoneUID: "usb-mic-1",
             launchAtLogin: true,
@@ -243,8 +257,18 @@ struct DictationLanguageAndSettingsTests {
         #expect(layout.whisperModelFolder(for: "small") != nil)
 
         let validChild = layout.parakeetModelDirectory(for: .v3)
+        let ultraChild = layout.parakeetModelDirectory(for: .ultra)
+        let cohereChild = layout.cohereModelDirectory(for: .transcribe2Nano)
         try FileManager.default.createDirectory(at: validChild, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: ultraChild, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cohereChild, withIntermediateDirectories: true)
+        #expect(validChild.lastPathComponent == "parakeet-tdt-0.6b-v3")
+        #expect(ultraChild.lastPathComponent == "parakeet-ultra")
+        #expect(cohereChild.deletingLastPathComponent().lastPathComponent == "cohere-transcribe-2.0-nano")
+        #expect(cohereChild.lastPathComponent == "q8")
         #expect(layout.isContainedModelDirectory(validChild) == true)
+        #expect(layout.isContainedModelDirectory(ultraChild) == true)
+        #expect(layout.isContainedModelDirectory(cohereChild) == true)
         #expect(layout.isContainedModelDirectory(outsideDir) == false)
 
         let symlinkedChild = layout.parakeetRootDirectory.appendingPathComponent("escaped", isDirectory: true)
@@ -264,5 +288,28 @@ struct DictationLanguageAndSettingsTests {
         #expect(settings.vocabulary.count == DictationSettings.maxVocabularyEntries)
         #expect(settings.vocabulary.first?.spoken.count == DictationSettings.maxVocabularyPhraseLength)
         #expect(settings.vocabulary.first?.replacement.count == DictationSettings.maxVocabularyPhraseLength)
+    }
+
+    @Test("Plain vocabulary terms without spoken phrases survive sanitization, JSON decode, and term extraction")
+    func plainVocabularyTermsAndRecognitionList() throws {
+        let json = """
+            {
+              "vocabulary": [
+                { "replacement": "PostgreSQL" },
+                { "spoken": "graph cue el", "replacement": "GraphQL" },
+                { "spoken": "", "replacement": "postgresql" },
+                { "spoken": "ignored", "replacement": "   " }
+              ]
+            }
+            """
+        let data = try #require(json.data(using: .utf8))
+        let decoded = try JSONDecoder().decode(DictationSettings.self, from: data)
+
+        #expect(decoded.vocabulary.count == 3)
+        #expect(decoded.vocabulary[0].spoken.isEmpty)
+        #expect(decoded.vocabulary[0].replacement == "PostgreSQL")
+        #expect(decoded.vocabulary[1].spoken == "graph cue el")
+        #expect(decoded.vocabulary[1].replacement == "GraphQL")
+        #expect(DictationSettings.recognitionTerms(from: decoded.vocabulary) == ["PostgreSQL", "GraphQL"])
     }
 }

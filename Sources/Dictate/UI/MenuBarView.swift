@@ -135,7 +135,7 @@ struct MenuBarView: View {
         switch coordinator.session.phase {
         case .idle:
             let modelStatus = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
-            if modelStatus.isDownloading {
+            if modelStatus.isDownloading || modelStatus.isPreparing {
                 return .working
             }
             if coordinator.hasMissingPermissions {
@@ -159,6 +159,9 @@ struct MenuBarView: View {
                 let percent = Int((progress * 100).rounded())
                 return "Downloading \(coordinator.activeModel.displayName) (\(percent)%)..."
             }
+            if modelStatus.isPreparing {
+                return "Preparing \(coordinator.activeModel.displayName)..."
+            }
             if !coordinator.permissions.accessibilityGranted || coordinator.permissions.microphone != .granted {
                 return "Permissions needed — click Start Dictation to allow"
             }
@@ -177,7 +180,9 @@ struct MenuBarView: View {
         case .listening:
             return "Listening..."
         case .stopping:
-            return "Transcribing locally..."
+            return coordinator.isLoadingModelForTranscription
+                ? "Loading \(coordinator.activeModel.displayName)..."
+                : "Transcribing locally..."
         case .error(let message):
             return "Error: \(message)"
         }

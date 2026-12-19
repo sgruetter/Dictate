@@ -4,6 +4,8 @@ import Foundation
 
 public actor WhisperKitEngine {
     private static let completionMarkerName = ".dictate-complete"
+    // Keep vocabulary prompts safely below Whisper's 224-token prompt window.
+    private static let maxPromptTokenCount = 180
 
     private let layout: ModelStorageLayout
     private var loadedModelID: String?
@@ -139,7 +141,8 @@ public actor WhisperKitEngine {
     public func transcribe(
         samples: [Float],
         model: SpeechModelDescriptor,
-        languageCode: String?
+        languageCode: String?,
+        vocabulary: [VocabularyEntry] = []
     ) async throws -> String {
         if loadedModelID != model.id || whisperKit == nil {
             try await loadModel(model)
@@ -148,13 +151,15 @@ public actor WhisperKitEngine {
             throw SpeechEngineError.loadFailed("WhisperKit is not initialized.")
         }
 
+        let promptTokens = Self.encodeVocabularyPrompt(vocabulary, using: pipe.tokenizer)
         let options = DecodingOptions(
             verbose: false,
             task: .transcribe,
             language: languageCode,
             detectLanguage: languageCode == nil,
             skipSpecialTokens: true,
-            withoutTimestamps: true
+            withoutTimestamps: true,
+            promptTokens: promptTokens
         )
 
         do {
@@ -166,6 +171,37 @@ public actor WhisperKitEngine {
             }
             throw SpeechEngineError.transcriptionFailed(error.localizedDescription)
         }
+    }
+
+    private static func encodeVocabularyPrompt(
+        _ entries: [VocabularyEntry],
+        using tokenizer: (any WhisperTokenizer)?
+    ) -> [Int]? {
+        guard let tokenizer else {
+            return nil
+        }
+        let terms = DictationSettings.recognitionTerms(from: entries)
+        guard !terms.isEmpty else {
+            return nil
+        }
+        let periodTokens = tokenizer.encode(text: ".").filter {
+            $0 < tokenizer.specialTokens.specialTokenBegin
+        }
+        let bodyBudget = max(1, maxPromptTokenCount - periodTokens.count)
+        let joined = terms.joined(separator: ", ")
+        let bodyTokens = tokenizer.encode(text: " " + joined).filter {
+            $0 < tokenizer.specialTokens.specialTokenBegin
+        }
+        guard !bodyTokens.isEmpty else {
+            return nil
+        }
+        var result = Array(bodyTokens.prefix(bodyBudget))
+        // End the conditioning prompt with a period so Whisper does not mimic an unpunctuated fragment list.
+        let endsWithTerminal = joined.last.map { ".!?".contains($0) } == true
+        if !periodTokens.isEmpty, !endsWithTerminal || bodyTokens.count > bodyBudget {
+            result.append(contentsOf: periodTokens)
+        }
+        return result
     }
 
     private func existingModelFolder(for variant: String) -> URL? {

@@ -130,6 +130,12 @@ private struct TrackedDownload {
     let task: Task<Void, Never>
 }
 
+private struct TrackedPreload {
+    let modelID: String
+    let token: UUID
+    let task: Task<Void, Never>
+}
+
 @MainActor
 @Observable
 public final class DictationCoordinator {
@@ -147,6 +153,7 @@ public final class DictationCoordinator {
     public private(set) var permissions: PermissionSnapshot = .unknown
     public private(set) var updateCapabilities = SoftwareUpdateCapabilities()
     public private(set) var isRecordingShortcut = false
+    public private(set) var isLoadingModelForTranscription = false
     public var selectedSettingsTab: SettingsTab = .general
     public private(set) var settingsPresentationRequestCount: UInt64 = 0
 
@@ -182,6 +189,7 @@ public final class DictationCoordinator {
     private var noticeTask: Task<Void, Never>?
     private var retryExpiryTask: Task<Void, Never>?
     private var downloadTasks: [String: TrackedDownload] = [:]
+    private var preloadTask: TrackedPreload?
     private var notifyWhenDownloadReady: Set<String> = []
     private var preloadWhenDownloadReady: Set<String> = []
     private var hasPromptedAccessibilityThisSession = false
@@ -233,6 +241,7 @@ public final class DictationCoordinator {
             }
         }
         probeForUpdatesIfNeeded()
+        preloadModelIfDownloaded(activeModel)
     }
 
     public func shutdown() async {
@@ -242,6 +251,9 @@ public final class DictationCoordinator {
         cancelTimersAndTasks()
         let activeDownloads = Array(downloadTasks.values)
         downloadTasks.removeAll()
+        preloadTask?.task.cancel()
+        preloadTask = nil
+        isLoadingModelForTranscription = false
         notifyWhenDownloadReady.removeAll()
         preloadWhenDownloadReady.removeAll()
         for entry in activeDownloads {
@@ -278,7 +290,7 @@ public final class DictationCoordinator {
 
     public func refreshModelStatuses() async {
         for model in SpeechModelCatalog.all {
-            if downloadTasks[model.id] != nil {
+            if downloadTasks[model.id] != nil || preloadTask?.modelID == model.id {
                 continue
             }
             let nextStatus = await dependencies.speechEngine.status(for: model)
@@ -372,6 +384,7 @@ public final class DictationCoordinator {
         }
         let cancelRun = session.run
         audioLevel = 0
+        isLoadingModelForTranscription = false
         clearRetainedRetrySamples()
         cancelActiveSessionTasks()
         gestureEngine.noteSessionEndedExternally()
@@ -570,12 +583,67 @@ public final class DictationCoordinator {
 
     public func selectModel(_ model: SpeechModelDescriptor) {
         updateSettings { $0.selectedModelID = model.id }
+        preloadModelIfDownloaded(model)
+    }
+
+    public func preloadModelIfDownloaded(_ model: SpeechModelDescriptor) {
+        guard settings.modelUnloadDelay != .immediately,
+            session.phase == .idle,
+            downloadTasks[model.id] == nil
+        else {
+            return
+        }
+        if preloadTask?.modelID == model.id {
+            return
+        }
+        cancelPreloadTask()
+        let token = UUID()
+        let modelID = model.id
+        let task = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                if self.preloadTask?.token == token {
+                    self.preloadTask = nil
+                }
+            }
+            let currentStatus = await self.dependencies.speechEngine.status(for: model)
+            guard !Task.isCancelled, self.preloadTask?.token == token, currentStatus == .downloaded else {
+                if !Task.isCancelled, self.preloadTask?.token == token {
+                    self.modelStatuses[modelID] = currentStatus
+                }
+                return
+            }
+            self.modelStatuses[modelID] = .preparing
+            do {
+                try await self.dependencies.speechEngine.loadModel(model)
+                guard !Task.isCancelled, self.preloadTask?.token == token else {
+                    return
+                }
+                await self.refreshModelStatuses(
+                    activeDownloadToken: nil, activePreloadToken: (modelID, token)
+                )
+                if self.session.phase == .idle {
+                    self.scheduleIdleModelUnload()
+                }
+            } catch is CancellationError {
+                if self.preloadTask?.token == token {
+                    self.modelStatuses[modelID] = await self.dependencies.speechEngine.status(for: model)
+                }
+            } catch {
+                if self.preloadTask?.token == token {
+                    self.modelStatuses[modelID] = await self.dependencies.speechEngine.status(for: model)
+                }
+            }
+        }
+        preloadTask = TrackedPreload(modelID: modelID, token: token, task: task)
     }
 
     public func downloadModel(
         _ model: SpeechModelDescriptor,
         notifyWhenReady: Bool = false,
-        preloadWhenReady: Bool = false
+        preloadWhenReady: Bool = true
     ) {
         let modelID = model.id
         if notifyWhenReady {
@@ -586,6 +654,9 @@ public final class DictationCoordinator {
         }
         guard downloadTasks[modelID] == nil else {
             return
+        }
+        if preloadTask?.modelID == modelID {
+            cancelPreloadTask()
         }
         let downloadToken = UUID()
         modelStatuses[modelID] = .downloading(progress: 0)
@@ -616,15 +687,21 @@ public final class DictationCoordinator {
 
                 let shouldPreload =
                     self.preloadWhenDownloadReady.contains(modelID)
+                    && self.settings.selectedModelID == modelID
                     && self.settings.modelUnloadDelay != .immediately
+                    && self.session.phase == .idle
                 if shouldPreload {
+                    self.modelStatuses[modelID] = .preparing
                     try await self.dependencies.speechEngine.loadModel(model)
                     guard !Task.isCancelled, self.downloadTasks[modelID]?.token == downloadToken else {
                         return
                     }
                 }
 
-                await self.refreshModelStatuses(excludingModelID: nil, activeDownloadToken: (modelID, downloadToken))
+                await self.refreshModelStatuses(
+                    activeDownloadToken: (modelID, downloadToken),
+                    activePreloadToken: nil
+                )
                 if case .error = self.session.phase, self.settings.selectedModelID == modelID {
                     self.clearRetainedRetrySamples()
                     self.session.apply(.dismissError)
@@ -649,9 +726,9 @@ public final class DictationCoordinator {
                             body: readyBody
                         )
                     )
-                    if shouldPreload, self.session.phase == .idle {
-                        self.scheduleIdleModelUnload()
-                    }
+                }
+                if shouldPreload, self.session.phase == .idle {
+                    self.scheduleIdleModelUnload()
                 }
             } catch is CancellationError {
                 if self.downloadTasks[modelID]?.token == downloadToken {
@@ -689,9 +766,16 @@ public final class DictationCoordinator {
     public func deleteModel(_ model: SpeechModelDescriptor) {
         let pendingDownload = downloadTasks[model.id]?.task
         cancelModelDownload(model)
+        let pendingPreload = preloadTask?.modelID == model.id ? preloadTask?.task : nil
+        if preloadTask?.modelID == model.id {
+            cancelPreloadTask()
+        }
         Task { [weak self] in
             if let pendingDownload {
                 await pendingDownload.value
+            }
+            if let pendingPreload {
+                await pendingPreload.value
             }
             guard let self else {
                 return
@@ -705,16 +789,44 @@ public final class DictationCoordinator {
         }
     }
 
+    private func cancelPreloadTask() {
+        guard let previous = preloadTask else {
+            return
+        }
+        preloadTask = nil
+        previous.task.cancel()
+        let previousModelID = previous.modelID
+        if modelStatuses[previousModelID] == .preparing,
+            let model = SpeechModelCatalog.model(for: previousModelID)
+        {
+            Task { [weak self] in
+                guard let self else {
+                    return
+                }
+                let updated = await self.dependencies.speechEngine.status(for: model)
+                guard self.preloadTask?.modelID != previousModelID,
+                    self.downloadTasks[previousModelID] == nil
+                else {
+                    return
+                }
+                self.modelStatuses[previousModelID] = updated
+            }
+        }
+    }
+
     private func refreshModelStatuses(
-        excludingModelID: String?,
-        activeDownloadToken: (String, UUID)?
+        activeDownloadToken: (String, UUID)?,
+        activePreloadToken: (String, UUID)?
     ) async {
         for model in SpeechModelCatalog.all {
-            if model.id == excludingModelID {
-                continue
-            }
             if let tracked = downloadTasks[model.id] {
                 if let activeDownloadToken, activeDownloadToken.0 == model.id, activeDownloadToken.1 == tracked.token {
+                    modelStatuses[model.id] = await dependencies.speechEngine.status(for: model)
+                }
+                continue
+            }
+            if let preload = preloadTask, preload.modelID == model.id {
+                if let activePreloadToken, activePreloadToken.0 == model.id, activePreloadToken.1 == preload.token {
                     modelStatuses[model.id] = await dependencies.speechEngine.status(for: model)
                 }
                 continue
@@ -735,7 +847,7 @@ public final class DictationCoordinator {
         guard !Task.isCancelled, session.run == run else {
             return
         }
-        if downloadTasks[model.id] == nil {
+        if downloadTasks[model.id] == nil, preloadTask?.modelID != model.id {
             modelStatuses[model.id] = modelStatus
         }
 
@@ -843,12 +955,23 @@ public final class DictationCoordinator {
         let model = activeModel
         let languageHint = DictationLanguage.engineHint(for: model, selectedCode: settings.languageCode)
 
+        defer {
+            if session.run == run {
+                isLoadingModelForTranscription = false
+            }
+        }
+
         do {
+            let needsLoad = await dependencies.speechEngine.status(for: model) != .loaded
+            if needsLoad, !Task.isCancelled, session.run == run {
+                isLoadingModelForTranscription = true
+            }
             try await dependencies.speechEngine.loadModel(model)
             guard !Task.isCancelled, session.run == run else {
                 SecureMemory.zero(&workingSamples)
                 return
             }
+            isLoadingModelForTranscription = false
             await refreshModelStatuses()
             guard !Task.isCancelled, session.run == run else {
                 SecureMemory.zero(&workingSamples)
@@ -858,7 +981,8 @@ public final class DictationCoordinator {
             let rawTranscript = try await dependencies.speechEngine.transcribe(
                 samples: workingSamples,
                 model: model,
-                languageCode: languageHint
+                languageCode: languageHint,
+                vocabulary: settings.vocabulary
             )
             guard !Task.isCancelled, session.run == run else {
                 SecureMemory.zero(&workingSamples)
@@ -870,8 +994,12 @@ public final class DictationCoordinator {
             SecureMemory.zero(&workingSamples)
 
             if !processed.isEmpty {
-                recordTranscript(processed)
-                let outcome = await dependencies.textInserter.insert(text: processed)
+                let historyText = processed.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !historyText.isEmpty {
+                    recordTranscript(historyText)
+                }
+                let textToInsert = DictationTextPipeline.insertionText(processed, settings: settings)
+                let outcome = await dependencies.textInserter.insert(text: textToInsert)
                 guard !Task.isCancelled, session.run == run else {
                     return
                 }
@@ -1067,19 +1195,25 @@ public final class DictationCoordinator {
 
     private func ensurePermissionsForDictationStart(openSettingsIfMicrophoneDenied: Bool) async -> Bool {
         permissions = await dependencies.permissions.currentPermissions()
+        var didPromptOrOpenSettings = false
 
         if !permissions.accessibilityGranted, !hasPromptedAccessibilityThisSession {
             hasPromptedAccessibilityThisSession = true
+            didPromptOrOpenSettings = true
             _ = await dependencies.permissions.requestAccessibilityPermission()
         }
 
         if permissions.microphone == .notDetermined {
+            didPromptOrOpenSettings = true
             _ = await dependencies.permissions.requestMicrophonePermission()
         } else if permissions.microphone == .denied, openSettingsIfMicrophoneDenied {
+            didPromptOrOpenSettings = true
             await dependencies.permissions.openMicrophoneSettings()
         }
 
-        permissions = await dependencies.permissions.currentPermissions()
+        if didPromptOrOpenSettings {
+            permissions = await dependencies.permissions.currentPermissions()
+        }
         if permissions.microphone != .granted || !permissions.accessibilityGranted {
             requestOpenSettings(tab: .permissions)
         }

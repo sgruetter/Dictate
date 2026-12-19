@@ -35,6 +35,7 @@ public protocol SpeechTranscribing: Sendable {
     func transcribe(
         samples: [Float],
         model: SpeechModelDescriptor,
-        languageCode: String?
+        languageCode: String?,
+        vocabulary: [VocabularyEntry]
     ) async throws -> String
 }

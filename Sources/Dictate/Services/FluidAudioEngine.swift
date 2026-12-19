@@ -67,11 +67,11 @@ public actor FluidAudioEngine {
             await unloadAllModels()
         }
         let directory = layout.parakeetModelDirectory(for: variant)
-        guard FileManager.default.fileExists(atPath: directory.path(percentEncoded: false)) else {
-            return
-        }
         guard layout.isContainedModelDirectory(directory) else {
             throw SpeechEngineError.deleteFailed("Refused to delete path outside the Dictate models directory.")
+        }
+        guard FileManager.default.fileExists(atPath: directory.path(percentEncoded: false)) else {
+            return
         }
         do {
             try FileManager.default.removeItem(at: directory)
@@ -135,7 +135,11 @@ public actor FluidAudioEngine {
         }
     }
 
-    public func transcribe(samples: [Float], model: SpeechModelDescriptor) async throws -> String {
+    public func transcribe(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        vocabulary: [VocabularyEntry] = []
+    ) async throws -> String {
         if loadedModelID != model.id || activeManager == nil {
             try await loadModel(model)
         }
@@ -143,18 +147,23 @@ public actor FluidAudioEngine {
             throw SpeechEngineError.loadFailed("Parakeet recognizer is not initialized.")
         }
 
-        // Parakeet expects at least ~1 second of 16 kHz audio; right-pad short utterances with silence.
-        let paddedSamples: [Float]
-        if samples.count < 16_000 {
-            paddedSamples = samples + Array(repeating: Float(0), count: 16_000 - samples.count)
+        // Only pad clips below FluidAudio's 0.3 s minimum; longer right-padding inside declared length causes hallucinations.
+        let minimumSamples = ASRConstants.minimumRequiredSamples(forSampleRate: ASRConstants.sampleRate)
+        let preparedSamples: [Float]
+        if samples.count < minimumSamples {
+            preparedSamples = samples + Array(repeating: Float(0), count: minimumSamples - samples.count)
         } else {
-            paddedSamples = samples
+            preparedSamples = samples
+        }
+
+        if let variant = model.parakeetVariant, variant != .v2 {
+            await manager.setCustomVocabulary(Self.customVocabularyTerms(from: vocabulary))
         }
 
         do {
             let layers = await manager.decoderLayerCount
             var decoderState = try TdtDecoderState(decoderLayers: layers)
-            let result = try await manager.transcribe(paddedSamples, decoderState: &decoderState)
+            let result = try await manager.transcribe(preparedSamples, decoderState: &decoderState)
             return result.text
         } catch {
             if Self.isCancellation(error) {
@@ -166,10 +175,48 @@ public actor FluidAudioEngine {
 
     private func asrVersion(for variant: ParakeetModelVariant) -> AsrModelVersion {
         switch variant {
+        case .ultra:
+            return .ultra
         case .v3:
             return .v3
         case .v2:
             return .v2
+        }
+    }
+
+    private static func customVocabularyTerms(from entries: [VocabularyEntry]) -> [CustomVocabularyTerm] {
+        var aliasesByCanonical: [String: (text: String, aliases: [String])] = [:]
+        var order: [String] = []
+        for entry in entries {
+            let canonical = entry.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !canonical.isEmpty else {
+                continue
+            }
+            let key = canonical.lowercased()
+            let alias = entry.spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if var existing = aliasesByCanonical[key] {
+                if !alias.isEmpty,
+                    alias.caseInsensitiveCompare(canonical) != .orderedSame,
+                    !existing.aliases.contains(where: { $0.caseInsensitiveCompare(alias) == .orderedSame })
+                {
+                    existing.aliases.append(alias)
+                    aliasesByCanonical[key] = existing
+                }
+            } else {
+                order.append(key)
+                let initialAliases: [String] =
+                    (!alias.isEmpty && alias.caseInsensitiveCompare(canonical) != .orderedSame) ? [alias] : []
+                aliasesByCanonical[key] = (text: canonical, aliases: initialAliases)
+            }
+        }
+        return order.compactMap { key in
+            guard let item = aliasesByCanonical[key] else {
+                return nil
+            }
+            return CustomVocabularyTerm(
+                text: item.text,
+                aliases: item.aliases.isEmpty ? nil : item.aliases
+            )
         }
     }
 

@@ -8,6 +8,29 @@ public enum FillerWordFilter {
     private static let germanFillers = ["äh", "ähm", "hm", "hmm"]
     private static let frenchFillers = ["euh", "heu", "hm", "hmm"]
 
+    // Function words and pronouns where immediate whitespace-only repetition ("I I", "the the", "wir wir")
+    // is almost always a speech stutter rather than intentional emphasis or valid grammar ("that that", "had had", "die die").
+    private static let englishStutterWords: Set<String> = [
+        "i", "we", "you", "he", "she", "it", "they",
+        "the", "a", "an",
+        "to", "of", "in", "on", "at", "for", "with", "from", "by", "as",
+        "and", "or", "but", "if",
+        "is", "are", "was", "were", "be",
+        "can", "could", "would", "should", "will", "do", "does", "did", "have", "has",
+        "my", "our", "your", "this", "these", "those",
+    ]
+    private static let germanStutterWords: Set<String> = [
+        "ich", "wir", "du", "er", "sie", "es", "ihr",
+        "ein", "eine", "einen", "einem", "einer",
+        "und", "oder", "aber",
+        "zu", "in", "im", "an", "am", "auf", "für", "mit", "von", "bei", "aus",
+        "ist", "sind", "war", "kann", "können", "wird", "werden", "hat", "haben",
+        "nicht", "auch", "noch", "schon",
+    ]
+    private static let duplicateWordRegex = try? NSRegularExpression(
+        pattern: "(?i)(?<![\\p{L}\\p{N}_\\-–—])([\\p{L}]+)([ \\t]+)(\\1)(?![\\p{L}\\p{N}_\\-–—])"
+    )
+
     public static func removeFillers(from text: String, languages: [String]? = nil) -> String {
         let fillers = activeFillers(for: languages)
         guard !fillers.isEmpty, !text.isEmpty else {
@@ -40,8 +63,70 @@ public enum FillerWordFilter {
             cleaned = String(first).uppercased() + cleaned.dropFirst()
         }
 
+        cleaned = removeStutteredFunctionWords(from: cleaned, languages: languages)
         cleaned = capitalizeAfterSentenceBoundary(cleaned)
         return cleaned
+    }
+
+    private static func removeStutteredFunctionWords(from text: String, languages: [String]?) -> String {
+        guard let regex = duplicateWordRegex, !text.isEmpty else {
+            return text
+        }
+        let stutterWords = activeStutterWords(for: languages)
+        guard !stutterWords.isEmpty else {
+            return text
+        }
+
+        var current = text
+        // Loop up to 3 passes to collapse triple stutters ("I I I think") deterministically.
+        for _ in 0..<3 {
+            let nsCurrent = current as NSString
+            let matches = regex.matches(in: current, range: NSRange(location: 0, length: nsCurrent.length))
+            var changed = false
+            var output = current
+            for match in matches.reversed() {
+                guard let firstRange = Range(match.range(at: 1), in: output),
+                    let secondWordRange = Range(match.range(at: 3), in: output),
+                    let fullRange = Range(match.range, in: output)
+                else {
+                    continue
+                }
+                let word = output[firstRange].lowercased()
+                guard stutterWords.contains(word) else {
+                    continue
+                }
+                let firstWord = String(output[firstRange])
+                let secondWord = String(output[secondWordRange])
+                // Preserve uppercase from the first occurrence when removing the duplicate.
+                let replacement =
+                    firstWord.first?.isUppercase == true ? firstWord : secondWord
+                output.replaceSubrange(fullRange, with: replacement)
+                changed = true
+            }
+            current = output
+            if !changed {
+                break
+            }
+        }
+        return current
+    }
+
+    private static func activeStutterWords(for languages: [String]?) -> Set<String> {
+        guard let languages, !languages.isEmpty else {
+            return englishStutterWords.union(germanStutterWords)
+        }
+        var combined: Set<String> = []
+        for code in languages {
+            switch code.lowercased() {
+            case "en":
+                combined.formUnion(englishStutterWords)
+            case "de":
+                combined.formUnion(germanStutterWords)
+            default:
+                break
+            }
+        }
+        return combined
     }
 
     private static func activeFillers(for languages: [String]?) -> [String] {

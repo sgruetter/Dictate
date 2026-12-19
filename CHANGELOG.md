@@ -4,6 +4,30 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- Added `Parakeet Ultra` and `Cohere Transcribe 2.0 Nano` (with `.clean` stutter-removal decoding) to the local model catalog.
+- Added decode-time custom vocabulary support: plain vocabulary terms guide `Whisper` via `promptTokens` and `Parakeet Ultra`/`TDT v3` via `setCustomVocabulary`, and restore exact casing post-transcription.
+- Added an `Add space after dictation` option in General Settings (enabled by default) that appends a trailing space when pasting so consecutive dictations separate cleanly.
+- Added a `Test Vocabulary` scratchpad field in Vocabulary Settings with inline `Dictate` and `Clear` controls and live exact-term match feedback.
+- Added opt-out **Auto-punctuate sentences** (terminal punctuation for multi-word clauses plus English and German question-mark repair) and **Spoken formatting commands** (breaks, bullet and ordered lists including inline `1. … 2. …`, unambiguous EN/DE punctuation, brackets, quotes, symbols, `all caps`, and `scratch that` / `streich das` self-corrections, plus a collapsible command reference) in General Settings, alongside conservative stuttered function-word deduplication in filler removal.
+
+### Changed
+
+- Made `Whisper Large v3 Turbo` the default recommended model for higher multilingual, accented-speech, and custom-vocabulary accuracy.
+- Preload and compile the active model in the background at app startup, on download, and on model selection (showing `Preparing…` while warming up) so the first dictation transcribes without a cold-load delay.
+- Updated the floating overlay to a compact pill during recording (gray pulsating dot while initializing, red dot once live) and a compact circular loading indicator during transcription, and fixed Liquid Glass overlay sizing on macOS 26+ so pills no longer clip or lose horizontal padding.
+- Simplified the Custom Vocabulary settings form to a single plain-term input while preserving backward compatibility for existing spoken-phrase overrides.
+
+### Fixed
+
+- Replaced per-session `AVAudioEngine` capture with an input-only CoreAudio `AUHAL` unit and mastering-quality resampling to eliminate ~600 ms startup delays and clipped sentence beginnings when output and input devices differ (such as AirPlay + USB microphone).
+- Removed manual 1-second digital zero-padding in `FluidAudioEngine` that caused hallucinated words on short utterances, and fixed Parakeet model deletion paths to match FluidAudio's actual folder names.
+- Terminated Whisper vocabulary `promptTokens` with a period so custom vocabulary hints no longer bias Whisper to omit sentence-ending punctuation.
+- Aligned Settings hint copy with macOS System Settings conventions by placing control descriptions directly beneath their labels and left-aligning section footers.
+
 ## [0.2.3] - 2026-12-19
 
 ### Changed
@@ -53,6 +77,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Privacy-first clipboard insertion with restoration, transient pasteboard markers, Secure Input detection, and opt-in recent transcript history.
 - Signed and double-notarized DMG packaging via GitHub Actions.
 
+[0.3.0]: https://github.com/sgruetter/dictate/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/sgruetter/dictate/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/sgruetter/dictate/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/sgruetter/dictate/compare/v0.2.0...v0.2.1

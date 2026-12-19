@@ -163,7 +163,7 @@ private struct SidebarStatusFooter: View {
             return .orange
         }
         let status = coordinator.modelStatuses[coordinator.activeModel.id] ?? .notDownloaded
-        if status.isDownloading {
+        if status.isDownloading || status.isPreparing {
             return .blue
         }
         return status.isReadyLocally ? .green : .secondary
@@ -177,7 +177,26 @@ private struct SidebarStatusFooter: View {
         if case .downloading(let progress) = status {
             return "Downloading (\(Int((progress * 100).rounded()))%)"
         }
+        if status.isPreparing {
+            return "Preparing model…"
+        }
         return status.isReadyLocally ? "Ready locally" : "Model not downloaded"
+    }
+}
+
+struct SettingsSectionFooter: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -282,7 +301,73 @@ private struct GeneralSettingsTab: View {
                 )
             }
 
-            Section {
+            Section("Text") {
+                Toggle(
+                    isOn: Binding(
+                        get: { coordinator.settings.appendTrailingSpace },
+                        set: { enabled in
+                            coordinator.updateSettings { $0.appendTrailingSpace = enabled }
+                        }
+                    )
+                ) {
+                    Text("Add space after dictation")
+                    Text("Appends a space when pasting so consecutive dictations separate cleanly.")
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { coordinator.settings.autoPunctuateSentences },
+                        set: { enabled in
+                            coordinator.updateSettings { $0.autoPunctuateSentences = enabled }
+                        }
+                    )
+                ) {
+                    Text("Auto-punctuate sentences")
+                    Text("Adds missing sentence endings and fixes English and German question marks.")
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { coordinator.settings.spokenFormattingCommands },
+                        set: { enabled in
+                            coordinator.updateSettings { $0.spokenFormattingCommands = enabled }
+                        }
+                    )
+                ) {
+                    Text("Spoken formatting commands")
+                    Text(
+                        "Converts cues for breaks, lists, punctuation, symbols, and \"scratch that\" into formatting."
+                    )
+                }
+
+                if coordinator.settings.spokenFormattingCommands {
+                    DisclosureGroup("Supported spoken commands") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            commandReferenceRow("Breaks", "new line, new paragraph (neue Zeile, neuer Absatz)")
+                            commandReferenceRow(
+                                "Lists",
+                                "bullet point, numbered point, number one/two…, First, … Second, … (Aufzählungspunkt, Punkt eins, Erstens… Zweitens…)"
+                            )
+                            commandReferenceRow(
+                                "Punctuation",
+                                "question mark, exclamation mark, full stop, comma, colon, semicolon, ellipsis, em/en dash (Fragezeichen, Ausrufezeichen, Doppelpunkt…)"
+                            )
+                            commandReferenceRow(
+                                "Brackets & quotes",
+                                "open/close parenthesis, bracket, brace, quote (Klammer auf/zu, Anführungszeichen auf/zu)"
+                            )
+                            commandReferenceRow(
+                                "Symbols & edits",
+                                "at sign, hashtag, forward slash, underscore, hyphen, all caps <word>, scratch that (streich das)"
+                            )
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.subheadline)
+                }
+            }
+
+            Section("System & Privacy") {
                 Toggle(
                     "Launch Dictate at login",
                     isOn: Binding(
@@ -308,20 +393,16 @@ private struct GeneralSettingsTab: View {
                 }
 
                 Toggle(
-                    "Save transcript history across restarts",
                     isOn: Binding(
                         get: { coordinator.settings.persistRecentTranscripts },
                         set: { enabled in
                             coordinator.updateSettings { $0.persistRecentTranscripts = enabled }
                         }
                     )
-                )
-            } header: {
-                Text("System & Privacy")
-            } footer: {
-                Text("Stores up to 10 transcripts locally when enabled. Turning this off deletes saved history.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                ) {
+                    Text("Save transcript history across restarts")
+                    Text("Stores up to 10 transcripts locally when enabled. Turning this off deletes saved history.")
+                }
             }
 
             Section("Updates") {
@@ -407,6 +488,18 @@ private struct GeneralSettingsTab: View {
         }
         return nil
     }
+
+    private func commandReferenceRow(_ category: String, _ examples: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(category)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+            Text(examples)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 }
 
 private struct ShortcutsSettingsTab: View {
@@ -434,9 +527,8 @@ private struct ShortcutsSettingsTab: View {
                 }
             }
 
-            Section {
+            Section("Trigger Mode") {
                 Picker(
-                    "Mode",
                     selection: Binding(
                         get: { coordinator.settings.shortcutMode },
                         set: { mode in
@@ -447,14 +539,11 @@ private struct ShortcutsSettingsTab: View {
                     ForEach(ShortcutTriggerMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
                     }
+                } label: {
+                    Text("Mode")
+                    Text("\(coordinator.settings.shortcutMode.summary) Press Escape anytime to cancel.")
                 }
                 .pickerStyle(.segmented)
-            } header: {
-                Text("Trigger Mode")
-            } footer: {
-                Text("\(coordinator.settings.shortcutMode.summary) Press Escape anytime to cancel.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section {
@@ -492,9 +581,9 @@ private struct ShortcutsSettingsTab: View {
                 }
             } footer: {
                 if !coordinator.settings.anyKeyboardBindings.isEmpty {
-                    Text("Click a shortcut to record a new key. Used on keyboards without specific rules below.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    SettingsSectionFooter(
+                        "Click a shortcut to record a new key. Used on keyboards without specific rules below."
+                    )
                 }
             }
 
@@ -567,9 +656,7 @@ private struct ShortcutsSettingsTab: View {
                 }
             } footer: {
                 if !coordinator.settings.keyboardSpecificBindings.isEmpty {
-                    Text("Keyboards listed here ignore Any Keyboard shortcuts.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    SettingsSectionFooter("Keyboards listed here ignore Any Keyboard shortcuts.")
                 }
             }
         }
@@ -817,9 +904,7 @@ private struct PermissionsSettingsTab: View {
             } header: {
                 Text("Optional")
             } footer: {
-                Text("Status updates automatically when you return from System Settings.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsSectionFooter("Status updates automatically when you return from System Settings.")
             }
         }
         .formStyle(.grouped)

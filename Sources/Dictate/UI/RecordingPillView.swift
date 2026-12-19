@@ -29,15 +29,12 @@ struct RecordingPillView: View {
     }
 
     private var listeningPill: some View {
-        HStack(spacing: 11) {
-            LiveRecordingDot(isActive: coordinator.session.phase == .listening)
+        let isListening = coordinator.session.phase == .listening
+        return HStack(spacing: 11) {
+            LiveRecordingDot(isListening: isListening)
 
-            AudioLevelBarsView(level: coordinator.audioLevel)
+            AudioLevelBarsView(level: isListening ? coordinator.audioLevel : 0)
                 .frame(width: 46, height: 18)
-
-            Text(coordinator.session.phase == .starting ? "Starting…" : "Listening")
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .foregroundStyle(.primary)
 
             Button {
                 coordinator.cancelDictation()
@@ -50,23 +47,21 @@ struct RecordingPillView: View {
             .buttonStyle(.plain)
             .help("Cancel dictation (Escape)")
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(isListening ? "Listening" : "Starting")
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
         .modifier(FallbackCapsuleSurfaceModifier(enabled: !usesSystemGlassSurface))
     }
 
     private var transcribingPill: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-                .controlSize(.small)
-
-            Text("Transcribing…")
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .foregroundStyle(.primary)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-        .modifier(FallbackCapsuleSurfaceModifier(enabled: !usesSystemGlassSurface))
+        let label = coordinator.isLoadingModelForTranscription ? "Loading model" : "Transcribing"
+        return ProgressView()
+            .controlSize(.small)
+            .frame(width: 44, height: 44)
+            .accessibilityLabel(label)
+            .help(label)
+            .modifier(FallbackCapsuleSurfaceModifier(enabled: !usesSystemGlassSurface))
     }
 
     private func errorPill(message: String) -> some View {
@@ -120,37 +115,27 @@ struct RecordingPillView: View {
 }
 
 private struct LiveRecordingDot: View {
-    let isActive: Bool
+    let isListening: Bool
     @State private var isPulsing = false
 
     var body: some View {
+        let color: Color = isListening ? .red : .secondary
         ZStack {
             Circle()
-                .fill(Color.red.opacity(0.28))
+                .fill(color.opacity(0.28))
                 .frame(width: 15, height: 15)
-                .scaleEffect(isActive && isPulsing ? 1.18 : 0.72)
-                .opacity(isActive ? 1 : 0)
+                .scaleEffect(isPulsing ? 1.18 : 0.72)
 
             Circle()
-                .fill(Color.red)
+                .fill(color)
                 .frame(width: 8.5, height: 8.5)
         }
         .frame(width: 15, height: 15)
+        .animation(.easeInOut(duration: 0.18), value: isListening)
         .onAppear {
-            updatePulse(active: isActive)
-        }
-        .onChange(of: isActive) { _, active in
-            updatePulse(active: active)
-        }
-    }
-
-    private func updatePulse(active: Bool) {
-        guard active else {
-            isPulsing = false
-            return
-        }
-        withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-            isPulsing = true
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                isPulsing = true
+            }
         }
     }
 }

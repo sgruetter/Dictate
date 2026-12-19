@@ -5,10 +5,17 @@ public struct VocabularyEntry: Identifiable, Codable, Hashable, Sendable {
     public var spoken: String
     public var replacement: String
 
-    public init(id: UUID = UUID(), spoken: String, replacement: String) {
+    public init(id: UUID = UUID(), spoken: String = "", replacement: String) {
         self.id = id
         self.spoken = spoken
         self.replacement = replacement
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.spoken = try container.decodeIfPresent(String.self, forKey: .spoken) ?? ""
+        self.replacement = try container.decode(String.self, forKey: .replacement)
     }
 }
 
@@ -87,6 +94,9 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var modelUnloadDelay: ModelUnloadOption
     public var playSounds: Bool
     public var removeFillerWords: Bool
+    public var autoPunctuateSentences: Bool
+    public var spokenFormattingCommands: Bool
+    public var appendTrailingSpace: Bool
     public var vocabulary: [VocabularyEntry]
     public var selectedMicrophoneUID: String?
     public var launchAtLogin: Bool
@@ -101,6 +111,9 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         modelUnloadDelay: ModelUnloadOption = .minutes15,
         playSounds: Bool = false,
         removeFillerWords: Bool = true,
+        autoPunctuateSentences: Bool = true,
+        spokenFormattingCommands: Bool = true,
+        appendTrailingSpace: Bool = true,
         vocabulary: [VocabularyEntry] = [],
         selectedMicrophoneUID: String? = nil,
         launchAtLogin: Bool = false,
@@ -116,6 +129,9 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         self.modelUnloadDelay = modelUnloadDelay
         self.playSounds = playSounds
         self.removeFillerWords = removeFillerWords
+        self.autoPunctuateSentences = autoPunctuateSentences
+        self.spokenFormattingCommands = spokenFormattingCommands
+        self.appendTrailingSpace = appendTrailingSpace
         self.vocabulary = Self.sanitizeVocabulary(vocabulary)
         self.selectedMicrophoneUID = selectedMicrophoneUID
         self.launchAtLogin = launchAtLogin
@@ -189,6 +205,11 @@ public struct DictationSettings: Codable, Equatable, Sendable {
             (try? container.decodeIfPresent(ModelUnloadOption.self, forKey: .modelUnloadDelay)) ?? .minutes15
         self.playSounds = try container.decodeIfPresent(Bool.self, forKey: .playSounds) ?? false
         self.removeFillerWords = try container.decodeIfPresent(Bool.self, forKey: .removeFillerWords) ?? true
+        self.autoPunctuateSentences =
+            try container.decodeIfPresent(Bool.self, forKey: .autoPunctuateSentences) ?? true
+        self.spokenFormattingCommands =
+            try container.decodeIfPresent(Bool.self, forKey: .spokenFormattingCommands) ?? true
+        self.appendTrailingSpace = try container.decodeIfPresent(Bool.self, forKey: .appendTrailingSpace) ?? true
         let decodedVocabulary = (try? container.decodeIfPresent([VocabularyEntry].self, forKey: .vocabulary)) ?? []
         self.vocabulary = Self.sanitizeVocabulary(decodedVocabulary)
         self.selectedMicrophoneUID = try container.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
@@ -288,11 +309,25 @@ public struct DictationSettings: Codable, Equatable, Sendable {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .prefix(maxVocabularyPhraseLength)
             )
-            guard !spoken.isEmpty, !replacement.isEmpty else {
+            guard !replacement.isEmpty else {
                 continue
             }
             sanitized.append(VocabularyEntry(id: entry.id, spoken: spoken, replacement: replacement))
         }
         return sanitized
+    }
+
+    /// Returns unique canonical terms in entry order for speech-engine recognition hints.
+    public static func recognitionTerms(from entries: [VocabularyEntry]) -> [String] {
+        var seen: Set<String> = []
+        var terms: [String] = []
+        for entry in entries {
+            let term = entry.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty, seen.insert(term.lowercased()).inserted else {
+                continue
+            }
+            terms.append(term)
+        }
+        return terms
     }
 }

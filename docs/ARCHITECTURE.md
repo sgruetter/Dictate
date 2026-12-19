@@ -29,19 +29,21 @@
    - Configurable silence auto-stop (off, 30 s, 60 s, or 120 s) prevents runaway recordings in toggle mode.
    - Configurable idle model unload timer (0, 5, 15, or 60 minutes, or never) releases CoreML memory after inactivity.
    - Failed transcriptions retain the captured 16 kHz PCM samples in memory for one-click retry until dismissed or replaced by a new session.
-   - Triggering dictation before any local model is downloaded selects the recommended model (`Parakeet TDT v3`), downloads and preloads it automatically, requests any missing Microphone or Accessibility permissions on demand (never at launch), and posts native macOS `UserNotifications` banners when download starts and when dictation is ready.
+   - Triggering dictation before any local model is downloaded selects the recommended model (`Whisper Large v3 Turbo`), downloads and preloads it automatically, requests any missing Microphone or Accessibility permissions on demand (never at launch), and posts native macOS `UserNotifications` banners when download starts and when dictation is ready.
 
 3. **Audio Capture (`AVAudioCaptureService`)**:
-   - Captures microphone input through `AVAudioEngine`, optionally binds a user-selected CoreAudio input device UID, and converts audio via `AVAudioConverter` to 16 kHz mono `Float32` PCM samples.
+   - Captures microphone input through an input-only CoreAudio `AUHAL` unit (output bus disabled so macOS never builds an output-coupled aggregate device such as AirPlay + USB mic), optionally binds a user-selected CoreAudio input device UID, and converts audio via a mastering-quality `AVAudioConverter` to 16 kHz mono `Float32` PCM samples.
    - Publishes normalized RMS audio levels (0.0 to 1.0) to drive the pill meter and silence detector.
 
 4. **Local Speech Engines (`CompositeSpeechEngine`)**:
-   - **`FluidAudioEngine` (Parakeet TDT v3 and v2)**: Downloads and loads CoreML bundles on the Apple Neural Engine under `~/Library/Application Support/Dictate/Models/parakeet/`. Parakeet TDT v3 auto-detects across 25 European languages; Parakeet TDT v2 targets English.
-   - **`WhisperKitEngine` (Whisper Tiny, Base, Small, Large v3 Turbo)**: Downloads and loads CoreML Whisper bundles under `~/Library/Application Support/Dictate/Models/whisper/`. Supports 99+ languages with either auto-detect or an explicit ISO-639-1 language hint.
-   - Each backend warms up its CoreML pipeline on load to avoid first-utterance compilation delay.
+   - **`WhisperKitEngine` (Whisper Large v3 Turbo, Small, Base, Tiny)**: Downloads and loads CoreML Whisper bundles under `~/Library/Application Support/Dictate/Models/whisper/`. Supports 99+ languages with either auto-detect or an explicit ISO-639-1 language hint, and injects custom vocabulary terms as `promptTokens` into the decoder.
+   - **`CohereEngine` (Cohere Transcribe 2.0 Nano)**: Downloads and loads CoreML Cohere 2.0 Nano bundles under `~/Library/Application Support/Dictate/Models/cohere/`. Supports 14 languages with auto-detect or an explicit language hint and `.clean` stutter-removal decoding on the Apple Neural Engine.
+   - **`FluidAudioEngine` (Parakeet Ultra, TDT v3, and TDT v2)**: Downloads and loads CoreML bundles on the Apple Neural Engine under `~/Library/Application Support/Dictate/Models/parakeet/`. Parakeet Ultra and TDT v3 auto-detect across 25 European languages and apply decode-time custom vocabulary biasing; Parakeet TDT v2 targets English.
+   - Each backend warms up its CoreML pipeline on load to avoid first-utterance compilation delay; `DictationCoordinator` preloads the selected model in the background at app launch, on download, and on selection (unless `Unload idle model` is set to `Right after dictation`), and `CompositeSpeechEngine` coalesces concurrent loads so dictation joins any in-flight preload.
 
 5. **Local Text Post-Processing (`DictationTextPipeline`)**:
-   - Runs optional filler-word removal first (preserving punctuation and sentence-start capitalization), then applies custom vocabulary replacements so exact casing (such as `SwiftPM` or `GitHub`) is never altered by filler capitalization.
+   - Runs optional filler-word and function-word stutter removal, optional spoken formatting commands (line/paragraph breaks, bullet and ordered lists including inline `1. … 2. …` splitting, unambiguous EN/DE punctuation, brackets, quotes, symbols, `all caps`, and `scratch that` self-corrections), and optional deterministic sentence punctuation and English/German question-mark repair before applying custom vocabulary replacements and canonical casing so exact spelling (such as `SwiftPM`, `PostgreSQL`, or `AGENTS.md`) is preserved.
+   - Formats the cleaned transcript for insertion, optionally appending a trailing space (enabled by default) so consecutive dictations separate cleanly while keeping recent-transcript history trimmed.
 
 6. **Universal Text Insertion (`PasteboardTextInserter`)**:
    - Saves all current `NSPasteboard.general` item representations and records `changeCount`.

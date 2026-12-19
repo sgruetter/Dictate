@@ -105,10 +105,13 @@ private actor FakeSpeechEngine: SpeechTranscribing {
     var shouldFailNextDownload = false
     var downloadGate: CheckedContinuation<Void, Never>?
     var pauseNextDownload = false
+    var loadGate: CheckedContinuation<Void, Never>?
+    var pauseNextLoad = false
     var downloadedModelIDs: [String] = []
     var loadedModelIDs: Set<String> = []
     var unloadCount = 0
     var lastLanguageHint: String?
+    var lastVocabulary: [VocabularyEntry] = []
 
     func status(for model: SpeechModelDescriptor) async -> SpeechModelStatus {
         if loadedModelIDs.contains(model.id) {
@@ -150,6 +153,15 @@ private actor FakeSpeechEngine: SpeechTranscribing {
         shouldFailNextDownload = fail
     }
 
+    func setPauseNextLoad(_ pause: Bool) {
+        pauseNextLoad = pause
+    }
+
+    func resumePausedLoad() {
+        loadGate?.resume()
+        loadGate = nil
+    }
+
     func deleteModel(_ model: SpeechModelDescriptor) async throws {
         loadedModelIDs.remove(model.id)
         statuses[model.id] = .notDownloaded
@@ -159,7 +171,14 @@ private actor FakeSpeechEngine: SpeechTranscribing {
         guard (statuses[model.id] ?? .notDownloaded).isReadyLocally else {
             throw SpeechEngineError.modelNotDownloaded(model.displayName)
         }
-        loadedModelIDs.insert(model.id)
+        if pauseNextLoad {
+            pauseNextLoad = false
+            await withCheckedContinuation { continuation in
+                loadGate = continuation
+            }
+        }
+        try Task.checkCancellation()
+        loadedModelIDs = [model.id]
     }
 
     func unloadAllModels() async {
@@ -170,11 +189,13 @@ private actor FakeSpeechEngine: SpeechTranscribing {
     func transcribe(
         samples: [Float],
         model: SpeechModelDescriptor,
-        languageCode: String?
+        languageCode: String?,
+        vocabulary: [VocabularyEntry]
     ) async throws -> String {
         _ = samples
         _ = model
         lastLanguageHint = languageCode
+        lastVocabulary = vocabulary
         if shouldFailNextTranscription {
             shouldFailNextTranscription = false
             throw SpeechEngineError.transcriptionFailed("Simulated engine failure")
@@ -583,8 +604,30 @@ struct DictationCoordinatorTests {
         await fixture.advanceClock(by: .milliseconds(250))
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
 
-        #expect(await fixture.inserter.insertedTexts == ["Hello SwiftPM."])
+        #expect(await fixture.inserter.insertedTexts == ["Hello SwiftPM. "])
         #expect(fixture.coordinator.lastTranscript == "Hello SwiftPM.")
+        #expect(await fixture.speech.lastVocabulary == settings.vocabulary)
+    }
+
+    @Test("Disabling appendTrailingSpace inserts text without a trailing space")
+    func disablingAppendTrailingSpaceInsertsExactTranscript() async {
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                modelUnloadDelay: .never,
+                appendTrailingSpace: false
+            )
+        )
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm."])
+        #expect(fixture.coordinator.lastTranscript == "Hello swift pm.")
     }
 
     @Test("Cancel discards capture and never inserts text")
@@ -703,7 +746,7 @@ struct DictationCoordinatorTests {
 
         fixture.coordinator.retryLastFailedTranscription()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
-        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm."])
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm. "])
         #expect(fixture.coordinator.canRetryLastFailure == false)
     }
 
@@ -768,7 +811,7 @@ struct DictationCoordinatorTests {
         fixture.coordinator.stopDictation()
         await fixture.advanceClock(by: .milliseconds(250))
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
-        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm."])
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm. "])
     }
 
     @Test("Auto-download failure marks model failed and notifies the user")
@@ -920,7 +963,7 @@ struct DictationCoordinatorTests {
         // Advance past the 250 ms stop-tail to complete transcription.
         await fixture.advanceClock(by: .milliseconds(250))
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
-        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm."])
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm. "])
     }
 
     @Test("Keeps at most 10 recent transcripts, copies any selected entry, and clears history")
@@ -929,7 +972,8 @@ struct DictationCoordinatorTests {
             settings: DictationSettings(
                 silenceAutoStop: .off,
                 modelUnloadDelay: .never,
-                removeFillerWords: false
+                removeFillerWords: false,
+                autoPunctuateSentences: false
             )
         )
         await fixture.coordinator.bootstrap()
@@ -1004,6 +1048,7 @@ struct DictationCoordinatorTests {
                 silenceAutoStop: .off,
                 modelUnloadDelay: .never,
                 removeFillerWords: false,
+                autoPunctuateSentences: false,
                 persistRecentTranscripts: true
             ),
             initialStoredTranscripts: [existing]
@@ -1144,5 +1189,121 @@ struct DictationCoordinatorTests {
         fixture.coordinator.probeForUpdatesIfNeeded()
         await Task.yield()
         #expect(await fixture.updater.probeCount == 2)
+    }
+
+    @Test("Bootstrap preloads the downloaded active model unless unload is immediate")
+    func bootstrapPreloadsDownloadedActiveModel() async {
+        let defaultID = SpeechModelCatalog.defaultModelID
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .minutes15))
+        await fixture.speech.setPauseNextLoad(true)
+        await fixture.coordinator.bootstrap()
+
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[defaultID] == .preparing })
+        await fixture.speech.resumePausedLoad()
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[defaultID] == .loaded })
+
+        let immediateFixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .immediately))
+        await immediateFixture.coordinator.bootstrap()
+        await Task.yield()
+        #expect(immediateFixture.coordinator.modelStatuses[defaultID] == .downloaded)
+    }
+
+    @Test("Selecting a downloaded model preloads it through preparing into loaded unless unload is immediate")
+    func selectModelPreloadsInBackground() async throws {
+        let ultra = try #require(SpeechModelCatalog.model(for: "parakeet-ultra"))
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .minutes5))
+        await fixture.speech.setStatus(.downloaded, for: ultra.id)
+        await fixture.coordinator.bootstrap()
+        #expect(
+            await fixture.waitUntil {
+                fixture.coordinator.modelStatuses[SpeechModelCatalog.defaultModelID] == .loaded
+            }
+        )
+
+        await fixture.speech.setPauseNextLoad(true)
+        fixture.coordinator.selectModel(ultra)
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .preparing })
+
+        await fixture.speech.resumePausedLoad()
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .loaded })
+
+        // Immediate unload mode skips background preloading.
+        let immediateFixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .immediately))
+        await immediateFixture.speech.setStatus(.downloaded, for: ultra.id)
+        await immediateFixture.coordinator.bootstrap()
+        immediateFixture.coordinator.selectModel(ultra)
+        await Task.yield()
+        #expect(immediateFixture.coordinator.modelStatuses[ultra.id] == .downloaded)
+    }
+
+    @Test("Cold model load during transcription surfaces loading state until model is ready")
+    func coldLoadSurfacesLoadingStateDuringTranscription() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .immediately))
+        await fixture.speech.setPauseNextLoad(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+
+        #expect(await fixture.waitUntil { fixture.coordinator.isLoadingModelForTranscription == true })
+        await fixture.speech.resumePausedLoad()
+
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(fixture.coordinator.isLoadingModelForTranscription == false)
+        #expect(await fixture.inserter.insertedTexts == ["Hello swift pm. "])
+    }
+
+    @Test("Standalone spoken formatting command inserts cleanly without adding a blank recent transcript")
+    func standaloneFormattingCommandSkipsRecentTranscriptHistory() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.speech.setTranscript("New paragraph")
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(await fixture.inserter.insertedTexts == ["\n\n"])
+        #expect(fixture.coordinator.recentTranscripts.isEmpty)
+    }
+
+    @Test("Downloading an unselected model does not preload it, and cancelling a preload clears preparing status")
+    func downloadUnselectedAndCancelPreloadLifecycle() async throws {
+        let ultra = try #require(SpeechModelCatalog.model(for: "parakeet-ultra"))
+        let cohere = try #require(SpeechModelCatalog.model(for: "cohere-transcribe-2-nano"))
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .minutes15))
+        await fixture.coordinator.bootstrap()
+        #expect(
+            await fixture.waitUntil {
+                fixture.coordinator.modelStatuses[SpeechModelCatalog.defaultModelID] == .loaded
+            }
+        )
+
+        // Downloading a non-selected model leaves it downloaded without preloading or evicting the active model.
+        fixture.coordinator.downloadModel(ultra)
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .downloaded })
+        #expect(fixture.coordinator.modelStatuses[SpeechModelCatalog.defaultModelID] == .loaded)
+
+        // Switching away from a model that is still preparing (even to an already-loaded model)
+        // resets the cancelled model's status back to downloaded.
+        await fixture.speech.setPauseNextLoad(true)
+        fixture.coordinator.selectModel(ultra)
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .preparing })
+
+        let defaultModel = SpeechModelCatalog.defaultModel
+        fixture.coordinator.selectModel(defaultModel)
+        await fixture.speech.resumePausedLoad()
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .downloaded })
+        #expect(fixture.coordinator.modelStatuses[defaultModel.id] == .loaded)
+
+        // Switching to another downloaded model also clears any prior preparing state and loads the new target.
+        await fixture.speech.setStatus(.downloaded, for: cohere.id)
+        fixture.coordinator.selectModel(cohere)
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[cohere.id] == .loaded })
     }
 }

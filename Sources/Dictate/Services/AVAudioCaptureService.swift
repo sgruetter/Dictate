@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import CoreAudio
 import DictateCore
 import Foundation
@@ -24,7 +25,15 @@ public enum AudioCaptureError: LocalizedError, Sendable {
 private final class SampleAccumulator: Sendable {
     // Cap continuous recording at 30 minutes of 16 kHz mono audio (~115 MB) to bound memory use.
     private static let maxSamples = 16_000 * 60 * 30
-    private let samples = OSAllocatedUnfairLock<[Float]>(initialState: [])
+    // Preallocate 30 seconds of 16 kHz audio to avoid heap reallocations during typical utterances.
+    private static let initialCapacity = 16_000 * 30
+    private let samples: OSAllocatedUnfairLock<[Float]>
+
+    init() {
+        var buffer: [Float] = []
+        buffer.reserveCapacity(Self.initialCapacity)
+        self.samples = OSAllocatedUnfairLock(initialState: buffer)
+    }
 
     func append(_ buffer: UnsafeBufferPointer<Float>) {
         samples.withLockUnchecked { storage in
@@ -55,41 +64,211 @@ private final class SampleAccumulator: Sendable {
     }
 }
 
-/// Throttles meter callbacks from the audio render thread to ~20 Hz so the UI is not flooded.
-private final class LevelThrottle: Sendable {
-    private static let minInterval: Duration = .milliseconds(50)
-    private let lastEmit = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+/// Passes the latest RMS meter level from the CoreAudio render thread to a Swift polling task
+/// without spawning Swift tasks on the real-time audio thread.
+private final class LatestLevelBuffer: Sendable {
+    private let state = OSAllocatedUnfairLock<Float?>(initialState: nil)
 
-    func shouldEmit() -> Bool {
-        let now = ContinuousClock.now
-        return lastEmit.withLock { previous in
-            if let previous, previous.duration(to: now) < Self.minInterval {
-                return false
-            }
-            previous = now
-            return true
+    func update(_ level: Float) {
+        state.withLock { $0 = level }
+    }
+
+    func take() -> Float? {
+        state.withLock { current in
+            let value = current
+            current = nil
+            return value
         }
     }
 }
 
-private final class AudioTapSession {
-    let engine: AVAudioEngine
+/// Owns preallocated buffers and resampler used exclusively on CoreAudio's serialized input render thread
+/// between `AudioOutputUnitStart` and `AudioOutputUnitStop`.
+private final class AudioRenderContext {
+    let audioUnit: AudioComponentInstance
+    let converter: AVAudioConverter
+    let renderBuffer: AVAudioPCMBuffer
+    let monoDownmixBuffer: AVAudioPCMBuffer?
+    let outputBuffer: AVAudioPCMBuffer
+    let channelCount: Int
     let accumulator: SampleAccumulator
+    let latestLevel: LatestLevelBuffer
 
-    init(engine: AVAudioEngine, accumulator: SampleAccumulator) {
-        self.engine = engine
+    init(
+        audioUnit: AudioComponentInstance,
+        converter: AVAudioConverter,
+        renderBuffer: AVAudioPCMBuffer,
+        monoDownmixBuffer: AVAudioPCMBuffer?,
+        outputBuffer: AVAudioPCMBuffer,
+        channelCount: Int,
+        accumulator: SampleAccumulator,
+        latestLevel: LatestLevelBuffer
+    ) {
+        self.audioUnit = audioUnit
+        self.converter = converter
+        self.renderBuffer = renderBuffer
+        self.monoDownmixBuffer = monoDownmixBuffer
+        self.outputBuffer = outputBuffer
+        self.channelCount = channelCount
         self.accumulator = accumulator
+        self.latestLevel = latestLevel
     }
 
-    func stop() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+    func processInput(
+        actionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+        timeStamp: UnsafePointer<AudioTimeStamp>,
+        frameCount: UInt32
+    ) -> OSStatus {
+        guard frameCount > 0, frameCount <= renderBuffer.frameCapacity else {
+            return noErr
+        }
+
+        renderBuffer.frameLength = frameCount
+        let byteSize = frameCount * UInt32(MemoryLayout<Float>.size)
+        let mutableList = UnsafeMutableAudioBufferListPointer(renderBuffer.mutableAudioBufferList)
+        for index in 0..<mutableList.count {
+            mutableList[index].mDataByteSize = byteSize
+        }
+
+        let renderStatus = AudioUnitRender(
+            audioUnit,
+            actionFlags,
+            timeStamp,
+            1,
+            frameCount,
+            renderBuffer.mutableAudioBufferList
+        )
+        guard renderStatus == noErr else {
+            return renderStatus
+        }
+
+        let sourceBuffer: AVAudioPCMBuffer
+        if let monoBuffer = monoDownmixBuffer,
+            let sourceChannels = renderBuffer.floatChannelData,
+            let destChannel = monoBuffer.floatChannelData?[0]
+        {
+            let frames = Int(frameCount)
+            let count = max(channelCount, 1)
+            let scale = 1.0 / Float(count)
+            for frame in 0..<frames {
+                var sum: Float = 0
+                for channel in 0..<count {
+                    sum += sourceChannels[channel][frame]
+                }
+                destChannel[frame] = sum * scale
+            }
+            monoBuffer.frameLength = frameCount
+            sourceBuffer = monoBuffer
+        } else {
+            sourceBuffer = renderBuffer
+        }
+
+        outputBuffer.frameLength = 0
+        var conversionError: NSError?
+        var providedInput = false
+        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+            if providedInput {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            providedInput = true
+            outStatus.pointee = .haveData
+            return sourceBuffer
+        }
+        guard status != .error, conversionError == nil else {
+            converter.reset()
+            return noErr
+        }
+
+        let convertedCount = Int(outputBuffer.frameLength)
+        guard convertedCount > 0, let channelData = outputBuffer.floatChannelData?[0] else {
+            return noErr
+        }
+
+        let pointer = UnsafeBufferPointer(start: channelData, count: convertedCount)
+        accumulator.append(pointer)
+
+        var sumSquares: Float = 0
+        for sample in pointer {
+            sumSquares += sample * sample
+        }
+        let rms = sqrt(sumSquares / Float(convertedCount))
+        let normalizedLevel = min(max(sqrt(rms) * 2.5, 0), 1)
+        latestLevel.update(normalizedLevel)
+        return noErr
     }
 }
 
+private func auhalInputRenderCallback(
+    inRefCon: UnsafeMutableRawPointer,
+    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+    inTimeStamp: UnsafePointer<AudioTimeStamp>,
+    inBusNumber: UInt32,
+    inNumberFrames: UInt32,
+    ioData: UnsafeMutablePointer<AudioBufferList>?
+) -> OSStatus {
+    _ = inBusNumber
+    _ = ioData
+    let context = Unmanaged<AudioRenderContext>.fromOpaque(inRefCon).takeUnretainedValue()
+    return context.processInput(
+        actionFlags: ioActionFlags,
+        timeStamp: inTimeStamp,
+        frameCount: inNumberFrames
+    )
+}
+
+private final class AudioCaptureSession {
+    private static let levelPollInterval: Duration = .milliseconds(50)
+
+    private let audioUnit: AudioComponentInstance
+    private let context: AudioRenderContext
+    private let levelPollTask: Task<Void, Never>
+    private var isStopped = false
+
+    init(
+        audioUnit: AudioComponentInstance,
+        context: AudioRenderContext,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) {
+        self.audioUnit = audioUnit
+        self.context = context
+        let levelBuffer = context.latestLevel
+        self.levelPollTask = Task {
+            while !Task.isCancelled {
+                if let level = levelBuffer.take() {
+                    onLevel(level)
+                }
+                try? await Task.sleep(for: Self.levelPollInterval)
+            }
+        }
+    }
+
+    var accumulator: SampleAccumulator {
+        context.accumulator
+    }
+
+    func stop() {
+        guard !isStopped else {
+            return
+        }
+        isStopped = true
+        levelPollTask.cancel()
+        // Stop and dispose the AUHAL before context can deallocate so the render callback cannot fire again.
+        AudioOutputUnitStop(audioUnit)
+        AudioUnitUninitialize(audioUnit)
+        AudioComponentInstanceDispose(audioUnit)
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+/// Captures microphone audio through an input-only CoreAudio AUHAL unit so macOS never creates
+/// an output-coupled aggregate device (such as AirPlay + USB mic) that delays capture startup.
 public actor AVAudioCaptureService: AudioCapturing {
     private static let targetSampleRate: Double = 16_000
-    private var activeSession: AudioTapSession?
+    private var activeSession: AudioCaptureSession?
 
     public init() {}
 
@@ -107,18 +286,176 @@ public actor AVAudioCaptureService: AudioCapturing {
             activeSession = nil
         }
 
-        let engine = AVAudioEngine()
-        if let deviceUID, !deviceUID.isEmpty, let deviceID = Self.audioDeviceID(forUID: deviceUID) {
-            // Fall back cleanly to the system default microphone if the saved device disconnected.
-            try? Self.bindInputDevice(deviceID, to: engine)
+        let deviceID = Self.resolveInputDeviceID(preferredUID: deviceUID)
+        guard deviceID != 0 else {
+            throw AudioCaptureError.audioUnitUnavailable
         }
 
-        let inputNode = engine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+        var componentDescription = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &componentDescription) else {
+            throw AudioCaptureError.audioUnitUnavailable
+        }
+
+        var maybeUnit: AudioComponentInstance?
+        guard AudioComponentInstanceNew(component, &maybeUnit) == noErr, let audioUnit = maybeUnit else {
+            throw AudioCaptureError.audioUnitUnavailable
+        }
+
+        var initialized = false
+        var renderContext: AudioRenderContext?
+        do {
+            let (renderFormat, bufferCapacity) = try Self.configureAudioUnit(audioUnit, deviceID: deviceID)
+            let context = try Self.makeRenderContext(
+                audioUnit: audioUnit,
+                renderFormat: renderFormat,
+                bufferCapacity: bufferCapacity
+            )
+            renderContext = context
+
+            var callbackStruct = AURenderCallbackStruct(
+                inputProc: auhalInputRenderCallback,
+                inputProcRefCon: Unmanaged.passUnretained(context).toOpaque()
+            )
+            let callbackStatus = AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_SetInputCallback,
+                kAudioUnitScope_Global,
+                0,
+                &callbackStruct,
+                UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+            )
+            guard callbackStatus == noErr else {
+                throw AudioCaptureError.audioUnitUnavailable
+            }
+
+            guard AudioUnitInitialize(audioUnit) == noErr else {
+                throw AudioCaptureError.audioUnitUnavailable
+            }
+            initialized = true
+
+            guard AudioOutputUnitStart(audioUnit) == noErr else {
+                throw AudioCaptureError.audioUnitUnavailable
+            }
+
+            activeSession = AudioCaptureSession(audioUnit: audioUnit, context: context, onLevel: onLevel)
+        } catch {
+            // Keep renderContext alive until after the audio unit is uninitialized and disposed.
+            withExtendedLifetime(renderContext) {
+                if initialized {
+                    AudioUnitUninitialize(audioUnit)
+                }
+                AudioComponentInstanceDispose(audioUnit)
+            }
+            throw error
+        }
+    }
+
+    private static func configureAudioUnit(
+        _ audioUnit: AudioComponentInstance,
+        deviceID: AudioDeviceID
+    ) throws -> (renderFormat: AVAudioFormat, bufferCapacity: AVAudioFrameCount) {
+        var enableInput: UInt32 = 1
+        let inputStatus = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Input,
+            1,
+            &enableInput,
+            UInt32(MemoryLayout<UInt32>.size)
+        )
+        guard inputStatus == noErr else {
+            throw AudioCaptureError.audioUnitUnavailable
+        }
+
+        var disableOutput: UInt32 = 0
+        let outputStatus = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Output,
+            0,
+            &disableOutput,
+            UInt32(MemoryLayout<UInt32>.size)
+        )
+        guard outputStatus == noErr else {
+            throw AudioCaptureError.audioUnitUnavailable
+        }
+
+        var mutableDeviceID = deviceID
+        let bindStatus = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &mutableDeviceID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        guard bindStatus == noErr else {
+            throw AudioCaptureError.audioUnitUnavailable
+        }
+
+        var hardwareASBD = AudioStreamBasicDescription()
+        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let formatQueryStatus = AudioUnitGetProperty(
+            audioUnit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            1,
+            &hardwareASBD,
+            &asbdSize
+        )
+        guard formatQueryStatus == noErr, hardwareASBD.mSampleRate > 0, hardwareASBD.mChannelsPerFrame > 0 else {
             throw AudioCaptureError.invalidInputFormat
         }
 
+        let hardwareChannels = AVAudioChannelCount(hardwareASBD.mChannelsPerFrame)
+        guard
+            let renderFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: hardwareASBD.mSampleRate,
+                channels: hardwareChannels,
+                interleaved: false
+            )
+        else {
+            throw AudioCaptureError.invalidInputFormat
+        }
+
+        var clientASBD = renderFormat.streamDescription.pointee
+        let setFormatStatus = AudioUnitSetProperty(
+            audioUnit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output,
+            1,
+            &clientASBD,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        )
+        guard setFormatStatus == noErr else {
+            throw AudioCaptureError.invalidInputFormat
+        }
+
+        var maxFramesPerSlice: UInt32 = 4_096
+        var maxFramesSize = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioUnitGetProperty(
+            audioUnit,
+            kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global,
+            0,
+            &maxFramesPerSlice,
+            &maxFramesSize
+        )
+        return (renderFormat, AVAudioFrameCount(max(maxFramesPerSlice, 4_096)))
+    }
+
+    private static func makeRenderContext(
+        audioUnit: AudioComponentInstance,
+        renderFormat: AVAudioFormat,
+        bufferCapacity: AVAudioFrameCount
+    ) throws -> AudioRenderContext {
         guard
             let targetFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
@@ -130,80 +467,54 @@ public actor AVAudioCaptureService: AudioCapturing {
             throw AudioCaptureError.converterCreationFailed
         }
 
-        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+        // AVAudioConverter handles 1- and 2-channel sources directly; downmix >2-channel interfaces first.
+        let hardwareChannels = renderFormat.channelCount
+        let converterInputFormat: AVAudioFormat
+        let monoDownmixBuffer: AVAudioPCMBuffer?
+        if hardwareChannels > 2 {
+            guard
+                let monoNativeFormat = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: renderFormat.sampleRate,
+                    channels: 1,
+                    interleaved: false
+                ),
+                let downmix = AVAudioPCMBuffer(pcmFormat: monoNativeFormat, frameCapacity: bufferCapacity)
+            else {
+                throw AudioCaptureError.converterCreationFailed
+            }
+            converterInputFormat = monoNativeFormat
+            monoDownmixBuffer = downmix
+        } else {
+            converterInputFormat = renderFormat
+            monoDownmixBuffer = nil
+        }
+
+        guard let converter = AVAudioConverter(from: converterInputFormat, to: targetFormat) else {
+            throw AudioCaptureError.converterCreationFailed
+        }
+        converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
+        converter.sampleRateConverterQuality = AVAudioQuality.medium.rawValue
+
+        let ratio = Self.targetSampleRate / renderFormat.sampleRate
+        let outputCapacity = max(AVAudioFrameCount(Double(bufferCapacity) * ratio) + 256, 1_024)
+        guard
+            let renderBuffer = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: bufferCapacity),
+            let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputCapacity)
+        else {
             throw AudioCaptureError.converterCreationFailed
         }
 
-        let accumulator = SampleAccumulator()
-        let levelThrottle = LevelThrottle()
-        let ratio = Self.targetSampleRate / inputFormat.sampleRate
-        let initialCapacity = max(AVAudioFrameCount(4_096 * ratio) + 256, 1_024)
-        let reusableBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: initialCapacity)
-        // Lock-protected handoff for passing non-Sendable AVAudioPCMBuffer into AVAudioConverterInputBlock.
-        let pendingInput = OSAllocatedUnfairLock<AVAudioPCMBuffer?>(uncheckedState: nil)
-
-        inputNode.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { buffer, _ in
-            let estimatedFrames = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64, 256)
-            let convertedBuffer: AVAudioPCMBuffer
-            if let reusableBuffer, reusableBuffer.frameCapacity >= estimatedFrames {
-                reusableBuffer.frameLength = 0
-                convertedBuffer = reusableBuffer
-            } else if let allocated = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: estimatedFrames) {
-                convertedBuffer = allocated
-            } else {
-                return
-            }
-
-            var conversionError: NSError?
-            pendingInput.withLockUnchecked { $0 = buffer }
-            defer { pendingInput.withLockUnchecked { $0 = nil } }
-            let status = converter.convert(to: convertedBuffer, error: &conversionError) { _, outStatus in
-                let nextBuffer = pendingInput.withLockUnchecked { stored -> AVAudioPCMBuffer? in
-                    defer { stored = nil }
-                    return stored
-                }
-                guard let nextBuffer else {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                outStatus.pointee = .haveData
-                return nextBuffer
-            }
-
-            guard status != .error, conversionError == nil else {
-                converter.reset()
-                return
-            }
-            let frameCount = Int(convertedBuffer.frameLength)
-            guard frameCount > 0, let channelData = convertedBuffer.floatChannelData?[0] else {
-                return
-            }
-
-            let pointer = UnsafeBufferPointer(start: channelData, count: frameCount)
-            accumulator.append(pointer)
-
-            guard levelThrottle.shouldEmit() else {
-                return
-            }
-            var sumSquares: Float = 0
-            for sample in pointer {
-                sumSquares += sample * sample
-            }
-            let rms = sqrt(sumSquares / Float(frameCount))
-            let normalizedLevel = min(max(sqrt(rms) * 2.5, 0), 1)
-            onLevel(normalizedLevel)
-        }
-
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            engine.stop()
-            accumulator.discard()
-            throw error
-        }
-        activeSession = AudioTapSession(engine: engine, accumulator: accumulator)
+        return AudioRenderContext(
+            audioUnit: audioUnit,
+            converter: converter,
+            renderBuffer: renderBuffer,
+            monoDownmixBuffer: monoDownmixBuffer,
+            outputBuffer: outputBuffer,
+            channelCount: Int(hardwareChannels),
+            accumulator: SampleAccumulator(),
+            latestLevel: LatestLevelBuffer()
+        )
     }
 
     public func stopCapture() async -> [Float] {
@@ -224,22 +535,11 @@ public actor AVAudioCaptureService: AudioCapturing {
         session.accumulator.discard()
     }
 
-    private static func bindInputDevice(_ deviceID: AudioDeviceID, to engine: AVAudioEngine) throws {
-        guard let audioUnit = engine.inputNode.audioUnit else {
-            throw AudioCaptureError.audioUnitUnavailable
+    private static func resolveInputDeviceID(preferredUID: String?) -> AudioDeviceID {
+        if let preferredUID, !preferredUID.isEmpty, let matched = audioDeviceID(forUID: preferredUID) {
+            return matched
         }
-        var mutableDeviceID = deviceID
-        let status = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &mutableDeviceID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-        guard status == noErr else {
-            throw AudioCaptureError.audioUnitUnavailable
-        }
+        return defaultInputDeviceID()
     }
 
     private static func enumerateInputDevices() -> [AudioInputDevice] {

@@ -32,6 +32,8 @@ final class RecordingHUDController {
                 usesSystemGlassSurface: usesSystemGlass
             )
         )
+        // Required so `intrinsicContentSize` and `fittingSize` report SwiftUI's ideal size inside NSGlassEffectView.
+        hostingView.sizingOptions = .intrinsicContentSize
         self.hostingView = hostingView
 
         let panel = NonActivatingHUDPanel(
@@ -49,7 +51,6 @@ final class RecordingHUDController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         if #available(macOS 26.0, *) {
-            hostingView.sizingOptions = []
             hostingView.autoresizingMask = [.width, .height]
 
             let glassView = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 240, height: 48))
@@ -63,7 +64,6 @@ final class RecordingHUDController {
             panel.contentView = rootContainer
             self.glassContainerView = glassView
         } else {
-            hostingView.sizingOptions = .intrinsicContentSize
             panel.contentView = hostingView
             self.glassContainerView = nil
         }
@@ -119,10 +119,23 @@ final class RecordingHUDController {
             return
         }
 
+        hostingView.invalidateIntrinsicContentSize()
         hostingView.layoutSubtreeIfNeeded()
-        let fittingSize = hostingView.fittingSize
-        let width = ceil(max(fittingSize.width, 160))
-        let height = ceil(max(fittingSize.height, 44))
+        let intrinsic = hostingView.intrinsicContentSize
+        let fallback = hostingView.fittingSize
+        let measuredWidth = intrinsic.width > 0 ? intrinsic.width : fallback.width
+        let measuredHeight = intrinsic.height > 0 ? intrinsic.height : fallback.height
+        let minWidth: CGFloat
+        switch coordinator.session.phase {
+        case .stopping:
+            minWidth = 44
+        case .starting, .listening:
+            minWidth = 116
+        case .error, .idle:
+            minWidth = 160
+        }
+        let width = ceil(max(measuredWidth, minWidth))
+        let height = ceil(max(measuredHeight, 44))
         let visibleFrame = screen.visibleFrame
         let origin = NSPoint(
             x: round(visibleFrame.midX - (width / 2)),
