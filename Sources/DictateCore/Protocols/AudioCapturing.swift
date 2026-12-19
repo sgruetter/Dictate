@@ -18,7 +18,7 @@ public protocol AudioCapturing: Sendable {
     func availableInputDevices() async -> [AudioInputDevice]
     func startCapture(
         deviceUID: String?,
-        onLevel: @escaping @Sendable (Float) -> Void
+        onMeter: @escaping @Sendable (AudioMeterSample) -> Void
     ) async throws
     /// Stops capturing and returns 16 kHz mono Float32 PCM samples.
     func stopCapture() async -> [Float]

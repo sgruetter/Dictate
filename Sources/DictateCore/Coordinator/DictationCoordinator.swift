@@ -106,6 +106,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable 
     case models
     case vocabulary
     case permissions
+    case about
 
     public var id: Self { self }
 
@@ -121,6 +122,8 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable 
             return "Vocabulary"
         case .permissions:
             return "Permissions"
+        case .about:
+            return "About"
         }
     }
 }
@@ -144,7 +147,7 @@ public final class DictationCoordinator {
 
     public private(set) var settings: DictationSettings
     public private(set) var session: DictationSessionState = .initial
-    public private(set) var audioLevel: Float = 0
+    public private(set) var audioBands: AudioSpectrumBands = .zero
     public private(set) var recentTranscripts: [RecentTranscript] = []
     public private(set) var transientNotice: String?
     public private(set) var modelStatuses: [String: SpeechModelStatus] = [:]
@@ -179,6 +182,7 @@ public final class DictationCoordinator {
     private let dependencies: DictationCoordinatorDependencies
     private let timing: DictationTimingConfiguration
     private var gestureEngine = ShortcutGestureEngine()
+    private var audioMeterNormalizer = AudioMeterNormalizer()
     private var retainedSamplesForRetry: [Float]?
     private var lastSpeechTimestamp: Duration = .zero
     private var captureStartTask: Task<Void, Never>?
@@ -383,7 +387,8 @@ public final class DictationCoordinator {
             return
         }
         let cancelRun = session.run
-        audioLevel = 0
+        audioMeterNormalizer.reset()
+        audioBands = .zero
         isLoadingModelForTranscription = false
         clearRetainedRetrySamples()
         cancelActiveSessionTasks()
@@ -881,9 +886,9 @@ public final class DictationCoordinator {
         do {
             try await dependencies.audioCapture.startCapture(
                 deviceUID: settings.selectedMicrophoneUID
-            ) { [weak self] level in
+            ) { [weak self] sample in
                 Task { @MainActor [weak self] in
-                    self?.handleAudioLevel(level, forRun: run)
+                    self?.handleAudioMeterSample(sample, forRun: run)
                 }
             }
         } catch {
@@ -928,7 +933,8 @@ public final class DictationCoordinator {
         }
 
         var samples = await dependencies.audioCapture.stopCapture()
-        audioLevel = 0
+        audioMeterNormalizer.reset()
+        audioBands = .zero
         guard !Task.isCancelled, session.run == run else {
             SecureMemory.zero(&samples)
             return
@@ -940,7 +946,7 @@ public final class DictationCoordinator {
             return
         }
 
-        guard samples.count >= timing.minimumAudioSamples else {
+        guard samples.count >= timing.minimumAudioSamples, SpeechAudioGate.containsSpeech(samples) else {
             SecureMemory.zero(&samples)
             session.apply(.finish)
             scheduleIdleModelUnload()
@@ -1070,12 +1076,12 @@ public final class DictationCoordinator {
         }
     }
 
-    private func handleAudioLevel(_ level: Float, forRun run: UInt64) {
+    private func handleAudioMeterSample(_ sample: AudioMeterSample, forRun run: UInt64) {
         guard session.run == run, session.phase == .listening else {
             return
         }
-        audioLevel = min(max(level, 0), 1)
-        if level >= timing.speechActivityThreshold {
+        audioBands = audioMeterNormalizer.process(sample.bands)
+        if sample.level >= timing.speechActivityThreshold {
             lastSpeechTimestamp = dependencies.clock.now()
         }
     }
@@ -1157,7 +1163,8 @@ public final class DictationCoordinator {
             persistSettings()
         }
 
-        audioLevel = 0
+        audioMeterNormalizer.reset()
+        audioBands = .zero
         captureStartTask = nil
         gestureEngine.noteSessionEndedExternally()
         session.apply(.cancel)
@@ -1224,7 +1231,8 @@ public final class DictationCoordinator {
         guard session.run == run else {
             return
         }
-        audioLevel = 0
+        audioMeterNormalizer.reset()
+        audioBands = .zero
         cancelActiveSessionTasks()
         gestureEngine.noteSessionEndedExternally()
         session.apply(.fail(message))

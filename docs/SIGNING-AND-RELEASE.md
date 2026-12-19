@@ -35,7 +35,7 @@ swift package resolve
 make install
 ```
 
-`scripts/bundle-app.sh` compiles the `arm64` release binary, bundles `Dictate.app` (including `AppIcon.icns`, `LICENSE`, and `THIRD-PARTY-NOTICES.md`), and signs inside-out with Hardened Runtime (`--options runtime`). It selects a signing identity in this order:
+`scripts/bundle-app.sh` compiles the `arm64` release binary, bundles `Dictate.app` (including `AppIcon.icns`, `LICENSE`, `THIRD-PARTY-NOTICES.md`, and `CHANGELOG.md`), and signs inside-out with Hardened Runtime (`--options runtime`). It selects a signing identity in this order:
 
 1. `SIGN_IDENTITY` environment variable (if set).
 2. First valid `Developer ID Application:` identity in Keychain.

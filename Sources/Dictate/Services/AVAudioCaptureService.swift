@@ -64,16 +64,22 @@ private final class SampleAccumulator: Sendable {
     }
 }
 
-/// Passes the latest RMS meter level from the CoreAudio render thread to a Swift polling task
-/// without spawning Swift tasks on the real-time audio thread.
-private final class LatestLevelBuffer: Sendable {
-    private let state = OSAllocatedUnfairLock<Float?>(initialState: nil)
+/// Passes the peak meter sample across each poll window from the CoreAudio render thread to a
+/// Swift polling task without spawning Swift tasks on the real-time audio thread.
+private final class LatestMeterBuffer: Sendable {
+    private let state = OSAllocatedUnfairLock<AudioMeterSample?>(initialState: nil)
 
-    func update(_ level: Float) {
-        state.withLock { $0 = level }
+    func update(_ sample: AudioMeterSample) {
+        state.withLock { current in
+            if let existing = current {
+                current = existing.peakCombined(with: sample)
+            } else {
+                current = sample
+            }
+        }
     }
 
-    func take() -> Float? {
+    func take() -> AudioMeterSample? {
         state.withLock { current in
             let value = current
             current = nil
@@ -92,7 +98,8 @@ private final class AudioRenderContext {
     let outputBuffer: AVAudioPCMBuffer
     let channelCount: Int
     let accumulator: SampleAccumulator
-    let latestLevel: LatestLevelBuffer
+    let latestMeter: LatestMeterBuffer
+    var spectrumAnalyzer = VoiceSpectrumAnalyzer()
     // Stores the single source buffer for `AVAudioConverterInputBlock` so `@Sendable` SDK annotations compile cleanly.
     let pendingInput = OSAllocatedUnfairLock<AVAudioPCMBuffer?>(uncheckedState: nil)
 
@@ -104,7 +111,7 @@ private final class AudioRenderContext {
         outputBuffer: AVAudioPCMBuffer,
         channelCount: Int,
         accumulator: SampleAccumulator,
-        latestLevel: LatestLevelBuffer
+        latestMeter: LatestMeterBuffer
     ) {
         self.audioUnit = audioUnit
         self.converter = converter
@@ -113,7 +120,7 @@ private final class AudioRenderContext {
         self.outputBuffer = outputBuffer
         self.channelCount = channelCount
         self.accumulator = accumulator
-        self.latestLevel = latestLevel
+        self.latestMeter = latestMeter
     }
 
     func processInput(
@@ -195,13 +202,8 @@ private final class AudioRenderContext {
         let pointer = UnsafeBufferPointer(start: channelData, count: convertedCount)
         accumulator.append(pointer)
 
-        var sumSquares: Float = 0
-        for sample in pointer {
-            sumSquares += sample * sample
-        }
-        let rms = sqrt(sumSquares / Float(convertedCount))
-        let normalizedLevel = min(max(sqrt(rms) * 2.5, 0), 1)
-        latestLevel.update(normalizedLevel)
+        let sample = spectrumAnalyzer.analyze(pointer)
+        latestMeter.update(sample)
         return noErr
     }
 }
@@ -235,21 +237,21 @@ private final class AudioCaptureSession {
     init(
         audioUnit: AudioComponentInstance,
         context: AudioRenderContext,
-        onLevel: @escaping @Sendable (Float) -> Void
+        onMeter: @escaping @Sendable (AudioMeterSample) -> Void
     ) {
         self.audioUnit = audioUnit
         self.context = context
-        self.levelPollTask = Self.makeLevelPollTask(levelBuffer: context.latestLevel, onLevel: onLevel)
+        self.levelPollTask = Self.makeMeterPollTask(meterBuffer: context.latestMeter, onMeter: onMeter)
     }
 
-    private static func makeLevelPollTask(
-        levelBuffer: LatestLevelBuffer,
-        onLevel: @escaping @Sendable (Float) -> Void
+    private static func makeMeterPollTask(
+        meterBuffer: LatestMeterBuffer,
+        onMeter: @escaping @Sendable (AudioMeterSample) -> Void
     ) -> Task<Void, Never> {
         Task {
             while !Task.isCancelled {
-                if let level = levelBuffer.take() {
-                    onLevel(level)
+                if let sample = meterBuffer.take() {
+                    onMeter(sample)
                 }
                 try? await Task.sleep(for: levelPollInterval)
             }
@@ -291,7 +293,7 @@ public actor AVAudioCaptureService: AudioCapturing {
 
     public func startCapture(
         deviceUID: String?,
-        onLevel: @escaping @Sendable (Float) -> Void
+        onMeter: @escaping @Sendable (AudioMeterSample) -> Void
     ) async throws {
         if let existing = activeSession {
             existing.stop()
@@ -356,7 +358,7 @@ public actor AVAudioCaptureService: AudioCapturing {
                 throw AudioCaptureError.audioUnitUnavailable
             }
 
-            activeSession = AudioCaptureSession(audioUnit: audioUnit, context: context, onLevel: onLevel)
+            activeSession = AudioCaptureSession(audioUnit: audioUnit, context: context, onMeter: onMeter)
         } catch {
             // Keep renderContext alive until after the audio unit is uninitialized and disposed.
             withExtendedLifetime(renderContext) {
@@ -526,7 +528,7 @@ public actor AVAudioCaptureService: AudioCapturing {
             outputBuffer: outputBuffer,
             channelCount: Int(hardwareChannels),
             accumulator: SampleAccumulator(),
-            latestLevel: LatestLevelBuffer()
+            latestMeter: LatestMeterBuffer()
         )
     }
 

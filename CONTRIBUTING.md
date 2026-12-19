@@ -1,21 +1,9 @@
 # Contributing
 
-Contributions are welcome. Keep changes focused, headless-tested, and compliant with the repository's Swift 6 engineering standards.
+Contributions are welcome through [GitHub Issues](https://github.com/sgruetter/dictate/issues).
 
-## Prerequisites
+## How to Help
 
-- macOS 15 or newer on Apple Silicon (`arm64`)
-- Xcode with Swift 6.2 or newer (no Homebrew tools required)
-
-## Development Workflow
-
-1. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SWIFT-STANDARDS.md](docs/SWIFT-STANDARDS.md) before modifying code.
-2. Keep domain logic inside `Sources/DictateCore/` without `AppKit`, `SwiftUI`, `AVFoundation`, `FluidAudio`, or `WhisperKit` imports.
-3. Add Swift Testing (`import Testing`) coverage in `Tests/DictateCoreTests/` for every new behavior or bug fix.
-4. Format and verify before opening a pull request:
-   ```bash
-   make format
-   make check
-   ```
-
-All pull requests must pass `make check` with zero compiler warnings, zero strict `swift-format` lint errors, and all unit tests green.
+- **Bug reports**: Open an issue with your macOS version, Dictate version, selected speech model, and steps to reproduce the problem.
+- **Feature requests and feedback**: Open an issue describing the workflow or problem you want to solve. I review suggestions and implement the ones that fit the app.
+- **Security issues**: Do not open a public issue. Follow [SECURITY.md](SECURITY.md) to report vulnerabilities privately.

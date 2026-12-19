@@ -4,6 +4,22 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- **About view in Settings**: See your installed version, release date, software update controls, What's New release notes, and quick links to GitHub in one place.
+
+### Changed
+
+- **Refined Settings experience**: Updated Settings to feel right at home alongside macOS System Settings, with native Liquid Glass styling, a fixed sidebar where labels and model names stay fully readable, clearer typography throughout, and software updates consolidated under **About**.
+- **Redesigned floating dictation indicator**: Replaced the volume bar with a symmetrical, centered pill that reacts live across 7 speech frequency bands and adapts smoothly to both quiet and loud microphones. It fades cleanly in and out, transitions into a subtle wave while transcribing without changing size, and reveals a cancel button when you hover over it.
+
+### Fixed
+
+- **No more phantom text on silence**: Releasing your dictation shortcut without speaking no longer inserts stray phrases like "Thank you." Dictate now ignores silence, steady background hum, and brief key clicks before transcribing.
+- **Steady menu-bar icon**: The menu-bar icon stays locked in place instead of shifting slightly when switching between idle, listening, and transcribing states.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
@@ -77,6 +93,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Privacy-first clipboard insertion with restoration, transient pasteboard markers, Secure Input detection, and opt-in recent transcript history.
 - Signed and double-notarized DMG packaging via GitHub Actions.
 
+[0.4.0]: https://github.com/sgruetter/dictate/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sgruetter/dictate/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/sgruetter/dictate/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/sgruetter/dictate/compare/v0.2.1...v0.2.2

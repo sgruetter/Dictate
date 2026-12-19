@@ -56,7 +56,7 @@ struct ModelsSettingsView: View {
             Section("Storage") {
                 HStack {
                     Text(storageLayout.rootDirectory.path(percentEncoded: false))
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                     Spacer()
@@ -112,12 +112,12 @@ private struct ModelRowView: View {
                 }
 
                 Text("\(model.languageBadge) · ~\(model.approximateSizeMB) MB · \(model.summary)")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
 
                 if case .failed(let errorMessage) = status {
                     Text(errorMessage)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.red)
                 }
             }
@@ -142,8 +142,8 @@ private struct ModelRowView: View {
                 ProgressView(value: progress)
                     .frame(width: 72)
                 Text("\(Int(progress * 100))%")
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 34, alignment: .trailing)
+                    .font(.subheadline.monospacedDigit())
+                    .frame(width: 36, alignment: .trailing)
                 Button("Cancel", action: onCancelDownload)
                     .controlSize(.small)
             }
@@ -153,7 +153,7 @@ private struct ModelRowView: View {
                 ProgressView()
                     .controlSize(.small)
                 Text("Preparing…")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
@@ -161,8 +161,8 @@ private struct ModelRowView: View {
             HStack(spacing: 8) {
                 if isSelected {
                     Label("Active", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8)
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(Color.green.opacity(0.12), in: Capsule())
                         .foregroundStyle(.green)
@@ -183,8 +183,8 @@ private struct ModelRowView: View {
 
     private func badge(_ text: String, tint: Color) -> some View {
         Text(text)
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 7)
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 8)
             .padding(.vertical, 2.5)
             .background(tint.opacity(0.13), in: Capsule())
             .foregroundStyle(tint)

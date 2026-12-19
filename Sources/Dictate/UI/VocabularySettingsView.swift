@@ -48,7 +48,7 @@ struct VocabularySettingsView: View {
 
                 if coordinator.settings.vocabulary.isEmpty {
                     Text("No custom terms yet. Add brand names, foreign words, acronyms, or technical terms.")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(coordinator.settings.vocabulary) { entry in
@@ -57,7 +57,7 @@ struct VocabularySettingsView: View {
                                 Text(entry.spoken)
                                     .foregroundStyle(.secondary)
                                 Image(systemName: "arrow.right")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.tertiary)
                             }
                             Text(entry.replacement)
@@ -96,10 +96,10 @@ struct VocabularySettingsView: View {
                 if !matched.isEmpty {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.green)
                         Text("Recognized: \(matched.joined(separator: ", "))")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 }

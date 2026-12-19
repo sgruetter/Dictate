@@ -6,7 +6,7 @@ struct SettingsView: View {
     let coordinator: DictationCoordinator
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
             List(
                 selection: Binding<SettingsTab?>(
                     get: { coordinator.selectedSettingsTab },
@@ -26,16 +26,21 @@ struct SettingsView: View {
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 185, ideal: 200, max: 230)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 SidebarStatusFooter(coordinator: coordinator)
             }
+            .background {
+                SidebarCollapseLockView()
+            }
+            .toolbar(removing: .sidebarToggle)
+            // Keep column width outermost so `.safeAreaInset` and `.toolbar(removing:)` do not reset it.
+            .navigationSplitViewColumnWidth(225)
         } detail: {
             detailContent
                 .navigationTitle(coordinator.selectedSettingsTab.displayName)
-                .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
+                .modifier(SettingsToolbarChromeModifier())
         }
-        .frame(minWidth: 700, minHeight: 500)
+        .frame(minWidth: 730, minHeight: 520)
         .task {
             await coordinator.refreshEnvironment()
             coordinator.probeForUpdatesIfNeeded()
@@ -70,6 +75,131 @@ struct SettingsView: View {
             VocabularySettingsView(coordinator: coordinator)
         case .permissions:
             PermissionsSettingsTab(coordinator: coordinator)
+        case .about:
+            AboutSettingsView(coordinator: coordinator)
+        }
+    }
+}
+
+private struct SidebarCollapseLockView: NSViewRepresentable {
+    @MainActor
+    final class Coordinator {
+        private var observations: [NSKeyValueObservation] = []
+        private weak var observedItem: NSSplitViewItem?
+
+        func attachIfNeeded(from view: NSView) {
+            guard let item = Self.findSidebarItem(from: view) else {
+                return
+            }
+            Self.enforceNonCollapsible(item)
+            guard observedItem !== item else {
+                return
+            }
+            observedItem = item
+            // SwiftUI re-enables `canCollapse` on split-view updates; observe and lock it back immediately.
+            observations = [
+                item.observe(\.canCollapse, options: [.new]) { [weak self] _, _ in
+                    MainActor.assumeIsolated {
+                        self?.enforceCurrentItem()
+                    }
+                },
+                item.observe(\.canCollapseFromWindowResize, options: [.new]) { [weak self] _, _ in
+                    MainActor.assumeIsolated {
+                        self?.enforceCurrentItem()
+                    }
+                },
+                item.observe(\.isCollapsed, options: [.new]) { [weak self] _, _ in
+                    MainActor.assumeIsolated {
+                        self?.enforceCurrentItem()
+                    }
+                },
+            ]
+        }
+
+        func invalidate() {
+            observations.removeAll()
+            observedItem = nil
+        }
+
+        private func enforceCurrentItem() {
+            guard let item = observedItem else {
+                return
+            }
+            Self.enforceNonCollapsible(item)
+        }
+
+        private static func enforceNonCollapsible(_ item: NSSplitViewItem) {
+            if item.canCollapse {
+                item.canCollapse = false
+            }
+            if item.canCollapseFromWindowResize {
+                item.canCollapseFromWindowResize = false
+            }
+            if item.isCollapsed {
+                item.isCollapsed = false
+            }
+        }
+
+        private static func findSidebarItem(from view: NSView) -> NSSplitViewItem? {
+            var cursor: NSView? = view
+            while let current = cursor {
+                if let splitView = current as? NSSplitView,
+                    let controller = splitView.delegate as? NSSplitViewController,
+                    let sidebar = controller.splitViewItems.first(where: { $0.behavior == .sidebar })
+                        ?? controller.splitViewItems.first
+                {
+                    return sidebar
+                }
+                cursor = current.superview
+            }
+            return nil
+        }
+    }
+
+    final class ObserverView: NSView {
+        var onAttach: ((NSView) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onAttach?(self)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView(frame: .zero)
+        let coordinator = context.coordinator
+        view.onAttach = { attachedView in
+            coordinator.attachIfNeeded(from: attachedView)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        context.coordinator.attachIfNeeded(from: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: ObserverView, coordinator: Coordinator) {
+        nsView.onAttach = nil
+        coordinator.invalidate()
+    }
+}
+
+private struct SettingsToolbarChromeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        let base = content.toolbar {
+            // Keeps the unified toolbar active after removing .sidebarToggle so the titlebar does not collapse.
+            ToolbarItem(placement: .automatic) {
+                Spacer()
+            }
+        }
+        if #available(macOS 26.0, *) {
+            base
+        } else {
+            base.toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         }
     }
 }
@@ -84,12 +214,13 @@ private struct SidebarRowView: View {
 
             Text(tab.displayName)
                 .font(.body)
+                .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if showAttentionBadge {
                 Image(systemName: "exclamationmark.circle.fill")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.orange)
                     .accessibilityLabel("Action needed")
             }
@@ -109,6 +240,8 @@ private struct SidebarRowView: View {
             return "text.book.closed.fill"
         case .permissions:
             return "lock.shield.fill"
+        case .about:
+            return "info.circle.fill"
         }
     }
 
@@ -124,6 +257,8 @@ private struct SidebarRowView: View {
             return .purple
         case .permissions:
             return showAttentionBadge ? .orange : .green
+        case .about:
+            return .teal
         }
     }
 }
@@ -141,15 +276,15 @@ private struct SidebarStatusFooter: View {
                     .fill(statusColor)
                     .frame(width: 7, height: 7)
                 Text(statusLabel)
-                    .font(.caption.weight(.medium))
+                    .font(.callout.weight(.medium))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Text(coordinator.activeModel.displayName)
-                .font(.caption2)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
@@ -193,7 +328,7 @@ struct SettingsSectionFooter: View {
 
     var body: some View {
         Text(text)
-            .font(.caption)
+            .font(.subheadline)
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -228,9 +363,9 @@ private struct PermissionCalloutView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.headline)
                 Text(message)
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
@@ -342,7 +477,7 @@ private struct GeneralSettingsTab: View {
 
                 if coordinator.settings.spokenFormattingCommands {
                     DisclosureGroup("Supported spoken commands") {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
                             commandReferenceRow("Breaks", "new line, new paragraph (neue Zeile, neuer Absatz)")
                             commandReferenceRow(
                                 "Lists",
@@ -363,7 +498,6 @@ private struct GeneralSettingsTab: View {
                         }
                         .padding(.top, 4)
                     }
-                    .font(.subheadline)
                 }
             }
 
@@ -404,98 +538,17 @@ private struct GeneralSettingsTab: View {
                     Text("Stores up to 10 transcripts locally when enabled. Turning this off deletes saved history.")
                 }
             }
-
-            Section("Updates") {
-                if let availableVersion = coordinator.updateCapabilities.availableUpdateVersion {
-                    HStack(alignment: .center, spacing: 10) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundStyle(Color.accentColor)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Dictate v\(availableVersion) is available")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Install and relaunch Dictate.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        Button("Install Update…") {
-                            coordinator.checkForUpdates()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                    .padding(10)
-                    .background(
-                        Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
-                    )
-                }
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Dictate \(appVersionSummary)")
-                            .font(.subheadline.weight(.medium))
-                        if let updateStatusSubtitle {
-                            Text(updateStatusSubtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    Button("Check for Updates…") {
-                        coordinator.checkForUpdates()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!coordinator.updateCapabilities.canCheckForUpdates)
-                }
-
-                if coordinator.updateCapabilities.isConfigured {
-                    Toggle(
-                        "Automatically install updates",
-                        isOn: Binding(
-                            get: { coordinator.updateCapabilities.automaticallyUpdates },
-                            set: { coordinator.setAutomaticallyUpdates($0) }
-                        )
-                    )
-                }
-            }
         }
         .formStyle(.grouped)
     }
 
-    private var appVersionSummary: String {
-        let shortVersion =
-            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
-        return "v\(shortVersion) (\(buildNumber))"
-    }
-
-    private var updateStatusSubtitle: String? {
-        guard coordinator.updateCapabilities.isConfigured else {
-            return "Updates are unavailable in this build."
-        }
-        if let lastCheckDate = coordinator.updateCapabilities.lastCheckDate {
-            let formatted = lastCheckDate.formatted(.relative(presentation: .named))
-            return "Last checked \(formatted)."
-        }
-        return nil
-    }
-
     private func commandReferenceRow(_ category: String, _ examples: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(category)
-                .font(.caption.weight(.semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
             Text(examples)
-                .font(.caption)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -549,7 +602,7 @@ private struct ShortcutsSettingsTab: View {
             Section {
                 if coordinator.settings.anyKeyboardBindings.isEmpty {
                     Text("No default shortcut. Keyboards without specific rules below will not start dictation.")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(coordinator.settings.anyKeyboardBindings) { binding in
@@ -604,7 +657,7 @@ private struct ShortcutsSettingsTab: View {
 
                 if coordinator.settings.keyboardSpecificBindings.isEmpty {
                     Text("Assign dedicated shortcuts to specific internal or external keyboards.")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(coordinator.settings.keyboardSpecificBindings) { binding in
@@ -627,7 +680,7 @@ private struct ShortcutsSettingsTab: View {
 
                 if let feedback = shortcutFeedback {
                     Text(feedback)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.orange)
                 }
             } header: {
@@ -951,15 +1004,15 @@ private struct PermissionRowView: View {
                 Text(title)
                     .font(.headline)
                 Text(description)
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 8)
 
             Label(badgeText, systemImage: badgeIcon)
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 8)
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .background(badgeColor.opacity(0.12), in: Capsule())
                 .foregroundStyle(badgeColor)

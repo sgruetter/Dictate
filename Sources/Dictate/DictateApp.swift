@@ -73,11 +73,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+@MainActor
+private enum MenuBarIconCache {
+    private static let canvasSize = NSSize(width: 18, height: 18)
+    private static var images: [String: NSImage] = [:]
+
+    static func image(named symbolName: String) -> NSImage {
+        if let cached = images[symbolName] {
+            return cached
+        }
+        let size = canvasSize
+        // Render every menu-bar symbol into the same fixed-size canvas so NSStatusItem width never shifts on state changes.
+        let fixedImage = NSImage(size: size, flipped: false) { rect in
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+            guard
+                let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(config)
+            else {
+                return false
+            }
+            let symbolSize = symbol.size
+            let drawRect = NSRect(
+                x: round((rect.width - symbolSize.width) / 2),
+                y: round((rect.height - symbolSize.height) / 2),
+                width: symbolSize.width,
+                height: symbolSize.height
+            )
+            symbol.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+        fixedImage.isTemplate = true
+        images[symbolName] = fixedImage
+        return fixedImage
+    }
+}
+
 private struct MenuBarLabelView: View {
     let coordinator: DictationCoordinator
 
     var body: some View {
-        Image(systemName: iconName)
+        Image(nsImage: MenuBarIconCache.image(named: iconName))
+            .accessibilityLabel("Dictate")
     }
 
     private var iconName: String {

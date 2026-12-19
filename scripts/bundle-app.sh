@@ -99,8 +99,13 @@ sign_sparkle_framework() {
     sign_item "$identity" "$framework_root" 0 0
 }
 
-echo "Building release binary (arm64)..."
-swift build --package-path "$ROOT_DIR" -c release --arch arm64
+MIN_MACOS_VERSION="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$INFO_PLIST")"
+SDK_VERSION="$(xcrun --show-sdk-version)"
+
+echo "Building release binary (arm64, macOS ${MIN_MACOS_VERSION}+ / SDK ${SDK_VERSION})..."
+# Stamp the active macOS SDK version so macOS 26+ enables native Liquid Glass window chrome.
+swift build --package-path "$ROOT_DIR" -c release --arch arm64 \
+    -Xlinker -platform_version -Xlinker macos -Xlinker "$MIN_MACOS_VERSION" -Xlinker "$SDK_VERSION"
 
 BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c release --arch arm64 --show-bin-path)"
 EXECUTABLE="$BIN_DIR/$APP_NAME"
@@ -149,10 +154,10 @@ if [[ -n "${SPARKLE_PUBLIC_KEY:-}" ]]; then
     /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $SPARKLE_PUBLIC_KEY" "$APP_BUNDLE/Contents/Info.plist"
 fi
 
-# Bundle license and third-party notices required for binary redistribution.
-for notice_file in "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD-PARTY-NOTICES.md"; do
-    if [[ -f "$notice_file" ]]; then
-        cp "$notice_file" "$APP_BUNDLE/Contents/Resources/"
+# Bundle license, third-party notices, and changelog for in-app release notes.
+for resource_file in "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD-PARTY-NOTICES.md" "$ROOT_DIR/CHANGELOG.md"; do
+    if [[ -f "$resource_file" ]]; then
+        cp "$resource_file" "$APP_BUNDLE/Contents/Resources/"
     fi
 done
 

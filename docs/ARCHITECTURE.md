@@ -33,7 +33,7 @@
 
 3. **Audio Capture (`AVAudioCaptureService`)**:
    - Captures microphone input through an input-only CoreAudio `AUHAL` unit (output bus disabled so macOS never builds an output-coupled aggregate device such as AirPlay + USB mic), optionally binds a user-selected CoreAudio input device UID, and converts audio via a mastering-quality `AVAudioConverter` to 16 kHz mono `Float32` PCM samples.
-   - Publishes normalized RMS audio levels (0.0 to 1.0) to drive the pill meter and silence detector.
+   - Publishes 7-band speech spectrum samples (`VoiceSpectrumAnalyzer` + `AudioMeterNormalizer`) and broadband RMS levels to drive the pill meter, silence auto-stop detector, and pre-transcription speech gate (`SpeechAudioGate`).
 
 4. **Local Speech Engines (`CompositeSpeechEngine`)**:
    - **`WhisperKitEngine` (Whisper Large v3 Turbo, Small, Base, Tiny)**: Downloads and loads CoreML Whisper bundles under `~/Library/Application Support/Dictate/Models/whisper/`. Supports 99+ languages with either auto-detect or an explicit ISO-639-1 language hint, and injects custom vocabulary terms as `promptTokens` into the decoder.

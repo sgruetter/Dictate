@@ -124,19 +124,23 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func makeWindow() -> NSWindow {
         let hostingController = NSHostingController(rootView: SettingsView(coordinator: coordinator))
         let created = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 580),
+            contentRect: NSRect(x: 0, y: 0, width: 790, height: 610),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         created.title = "Dictate Settings"
         created.toolbarStyle = .unified
-        created.titlebarSeparatorStyle = .automatic
+        if #available(macOS 26.0, *) {
+            created.titlebarSeparatorStyle = .none
+        } else {
+            created.titlebarSeparatorStyle = .automatic
+        }
         created.isReleasedWhenClosed = false
         created.collectionBehavior.insert(.moveToActiveSpace)
-        created.minSize = NSSize(width: 700, height: 500)
+        created.minSize = NSSize(width: 730, height: 520)
         created.contentViewController = hostingController
-        created.setContentSize(NSSize(width: 760, height: 580))
+        created.setContentSize(NSSize(width: 790, height: 610))
         created.delegate = self
         center(created, on: activeScreen())
         window = created

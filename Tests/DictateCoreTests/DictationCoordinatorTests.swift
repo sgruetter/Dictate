@@ -68,31 +68,35 @@ private actor FakeAudioCapture: AudioCapturing {
     var startCount = 0
     var stopCount = 0
     var cancelCount = 0
-    private var levelHandler: (@Sendable (Float) -> Void)?
+    private var meterHandler: (@Sendable (AudioMeterSample) -> Void)?
 
     func availableInputDevices() async -> [AudioInputDevice] {
         [AudioInputDevice(uid: "default-mic", name: "Built-in Mic", isDefault: true)]
     }
 
-    func startCapture(deviceUID: String?, onLevel: @escaping @Sendable (Float) -> Void) async throws {
+    func startCapture(deviceUID: String?, onMeter: @escaping @Sendable (AudioMeterSample) -> Void) async throws {
         _ = deviceUID
         startCount += 1
-        levelHandler = onLevel
+        meterHandler = onMeter
+    }
+
+    func setSamples(_ samples: [Float]) {
+        samplesToReturn = samples
     }
 
     func emitLevel(_ level: Float) {
-        levelHandler?(level)
+        meterHandler?(AudioMeterSample(uniformLevel: level))
     }
 
     func stopCapture() async -> [Float] {
         stopCount += 1
-        levelHandler = nil
+        meterHandler = nil
         return samplesToReturn
     }
 
     func cancelCapture() async {
         cancelCount += 1
-        levelHandler = nil
+        meterHandler = nil
     }
 }
 
@@ -110,6 +114,7 @@ private actor FakeSpeechEngine: SpeechTranscribing {
     var downloadedModelIDs: [String] = []
     var loadedModelIDs: Set<String> = []
     var unloadCount = 0
+    var transcribeCount = 0
     var lastLanguageHint: String?
     var lastVocabulary: [VocabularyEntry] = []
 
@@ -194,6 +199,7 @@ private actor FakeSpeechEngine: SpeechTranscribing {
     ) async throws -> String {
         _ = samples
         _ = model
+        transcribeCount += 1
         lastLanguageHint = languageCode
         lastVocabulary = vocabulary
         if shouldFailNextTranscription {
@@ -1305,5 +1311,23 @@ struct DictationCoordinatorTests {
         await fixture.speech.setStatus(.downloaded, for: cohere.id)
         fixture.coordinator.selectModel(cohere)
         #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[cohere.id] == .loaded })
+    }
+
+    @Test("Silent recording skips speech engine and inserts nothing")
+    func silentRecordingSkipsTranscription() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.audio.setSamples(Array(repeating: 0, count: 16_000))
+        await fixture.speech.setTranscript("Thank you.")
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(await fixture.speech.transcribeCount == 0)
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+        #expect(fixture.coordinator.recentTranscripts.isEmpty)
     }
 }

@@ -3,20 +3,24 @@ import SwiftUI
 
 struct RecordingPillView: View {
     let coordinator: DictationCoordinator
+    let hoverState: HUDHoverState
     let usesSystemGlassSurface: Bool
 
-    init(coordinator: DictationCoordinator, usesSystemGlassSurface: Bool = false) {
+    init(
+        coordinator: DictationCoordinator,
+        hoverState: HUDHoverState = HUDHoverState(),
+        usesSystemGlassSurface: Bool = false
+    ) {
         self.coordinator = coordinator
+        self.hoverState = hoverState
         self.usesSystemGlassSurface = usesSystemGlassSurface
     }
 
     var body: some View {
         Group {
             switch coordinator.session.phase {
-            case .starting, .listening:
-                listeningPill
-            case .stopping:
-                transcribingPill
+            case .starting, .listening, .stopping:
+                activityPill
             case .error(let message):
                 errorPill(message: message)
             case .idle:
@@ -28,40 +32,68 @@ struct RecordingPillView: View {
         .padding(usesSystemGlassSurface ? 0 : 8)
     }
 
-    private var listeningPill: some View {
-        let isListening = coordinator.session.phase == .listening
-        return HStack(spacing: 11) {
-            LiveRecordingDot(isListening: isListening)
-
-            AudioLevelBarsView(level: isListening ? coordinator.audioLevel : 0)
-                .frame(width: 46, height: 18)
-
-            Button {
-                coordinator.cancelDictation()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 15))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Cancel dictation (Escape)")
+    private var activityPill: some View {
+        let phase = coordinator.session.phase
+        let isUnderway = phase.isUnderway
+        let showCancel = isUnderway && hoverState.isHovered
+        let mode: ActivityBarsMode
+        switch phase {
+        case .starting:
+            mode = .starting
+        case .listening:
+            mode = .listening
+        case .stopping:
+            mode = .processing
+        case .idle, .error:
+            mode = .starting
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(isListening ? "Listening" : "Starting")
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-        .modifier(FallbackCapsuleSurfaceModifier(enabled: !usesSystemGlassSurface))
-    }
 
-    private var transcribingPill: some View {
-        let label = coordinator.isLoadingModelForTranscription ? "Loading model" : "Transcribing"
-        return ProgressView()
-            .controlSize(.small)
-            .frame(width: 44, height: 44)
-            .accessibilityLabel(label)
-            .help(label)
-            .modifier(FallbackCapsuleSurfaceModifier(enabled: !usesSystemGlassSurface))
+        let accessibilityLabel: String
+        switch phase {
+        case .starting:
+            accessibilityLabel = "Starting dictation. Cancel dictation."
+        case .listening:
+            accessibilityLabel = "Listening. Cancel dictation."
+        case .stopping:
+            accessibilityLabel = coordinator.isLoadingModelForTranscription ? "Loading model" : "Transcribing"
+        case .idle, .error:
+            accessibilityLabel = "Dictate"
+        }
+
+        return Button {
+            if isUnderway {
+                coordinator.cancelDictation()
+            }
+        } label: {
+            ZStack {
+                ActivityBarsView(
+                    mode: mode,
+                    bands: phase == .listening ? coordinator.audioBands : .zero
+                )
+                .frame(width: 48, height: 18)
+                .opacity(showCancel ? 0 : 1)
+                .scaleEffect(showCancel ? 0.86 : 1)
+
+                Image(systemName: "xmark")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .opacity(showCancel ? 1 : 0)
+                    .scaleEffect(showCancel ? 1 : 0.86)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 13)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isUnderway)
+        .animation(.easeInOut(duration: 0.14), value: showCancel)
+        .accessibilityLabel(accessibilityLabel)
+        .help(
+            isUnderway
+                ? "Cancel dictation (Escape)"
+                : (coordinator.isLoadingModelForTranscription ? "Loading model" : "Transcribing")
+        )
+        .modifier(FallbackCapsuleSurfaceModifier(enabled: !usesSystemGlassSurface))
     }
 
     private func errorPill(message: String) -> some View {
@@ -114,46 +146,89 @@ struct RecordingPillView: View {
     }
 }
 
-private struct LiveRecordingDot: View {
-    let isListening: Bool
-    @State private var isPulsing = false
+private enum ActivityBarsMode: Equatable {
+    case starting
+    case listening
+    case processing
+}
+
+private struct ActivityBarsView: View {
+    private static let barWidth: CGFloat = 3.5
+    private static let barMaxHeight: CGFloat = 18
+    private static let minScale: CGFloat = 0.20
+    private static let wavePeriodSeconds: Double = 1.05
+    private static let wavePhaseStep: Double = 0.55
+
+    let mode: ActivityBarsMode
+    let bands: AudioSpectrumBands
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isStartingPulseDimmed = false
 
     var body: some View {
-        let color: Color = isListening ? .red : .secondary
-        ZStack {
-            Circle()
-                .fill(color.opacity(0.28))
-                .frame(width: 15, height: 15)
-                .scaleEffect(isPulsing ? 1.18 : 0.72)
-
-            Circle()
-                .fill(color)
-                .frame(width: 8.5, height: 8.5)
+        TimelineView(.animation(paused: mode != .processing)) { context in
+            let elapsed = context.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 3.5) {
+                ForEach(0..<AudioSpectrumBands.count, id: \.self) { index in
+                    Capsule(style: .continuous)
+                        .fill(barFill)
+                        .frame(width: Self.barWidth, height: barHeight(for: index, elapsed: elapsed))
+                        .opacity(barOpacity(for: index, elapsed: elapsed))
+                }
+            }
         }
-        .frame(width: 15, height: 15)
-        .animation(.easeInOut(duration: 0.18), value: isListening)
+        .animation(.spring(duration: 0.12, bounce: 0.10), value: bands)
+        .animation(.easeInOut(duration: 0.18), value: mode)
         .onAppear {
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                isPulsing = true
+            withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
+                isStartingPulseDimmed = true
             }
         }
     }
-}
 
-private struct AudioLevelBarsView: View {
-    let level: Float
-    private let weights: [CGFloat] = [0.42, 0.72, 0.94, 1.0, 0.88, 0.66, 0.40]
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(Array(weights.enumerated()), id: \.offset) { _, weight in
-                let scaled = max(0.20, min(1.0, CGFloat(level) * weight))
-                Capsule(style: .continuous)
-                    .fill(Color.accentColor.gradient)
-                    .frame(width: 3.5, height: 18 * scaled)
-            }
+    private var barFill: AnyShapeStyle {
+        switch mode {
+        case .starting:
+            return AnyShapeStyle(Color.secondary)
+        case .listening:
+            return AnyShapeStyle(Color.accentColor.gradient)
+        case .processing:
+            return AnyShapeStyle(Color.primary)
         }
-        .animation(.spring(duration: 0.14, bounce: 0.15), value: level)
+    }
+
+    private func processingWave(for index: Int, elapsed: Double) -> Double {
+        let angle = (elapsed * 2.0 * .pi / Self.wavePeriodSeconds) - (Double(index) * Self.wavePhaseStep)
+        return pow(0.5 * (sin(angle) + 1.0), 1.6)
+    }
+
+    private func barHeight(for index: Int, elapsed: Double) -> CGFloat {
+        let baseHeight = Self.barMaxHeight * Self.minScale
+        switch mode {
+        case .starting:
+            return baseHeight
+        case .listening:
+            let normalized = min(1.0, max(0, CGFloat(bands[index])))
+            let scaled = Self.minScale + (1.0 - Self.minScale) * normalized
+            return Self.barMaxHeight * scaled
+        case .processing:
+            guard !reduceMotion else {
+                return baseHeight
+            }
+            let wave = CGFloat(processingWave(for: index, elapsed: elapsed))
+            return baseHeight + (4.8 * wave)
+        }
+    }
+
+    private func barOpacity(for index: Int, elapsed: Double) -> Double {
+        switch mode {
+        case .starting:
+            return isStartingPulseDimmed ? 0.42 : 0.88
+        case .listening:
+            return 1.0
+        case .processing:
+            let wave = processingWave(for: index, elapsed: elapsed)
+            return 0.30 + (0.68 * wave)
+        }
     }
 }
 

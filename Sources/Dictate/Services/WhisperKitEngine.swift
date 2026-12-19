@@ -159,7 +159,8 @@ public actor WhisperKitEngine {
             detectLanguage: languageCode == nil,
             skipSpecialTokens: true,
             withoutTimestamps: true,
-            promptTokens: promptTokens
+            promptTokens: promptTokens,
+            suppressBlank: true
         )
 
         do {
