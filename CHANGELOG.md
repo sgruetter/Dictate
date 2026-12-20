@@ -4,6 +4,18 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-20
+
+### Changed
+
+- **Curated model lineup with clear strengths**: Narrowed local models to three best-in-class choices—**Whisper Large v3 Turbo** (`Most Accurate`), **Parakeet Ultra** (`Fastest`), and **Whisper Small** (`Compact`)—so every model supports custom vocabulary and each row clearly shows what it is best for.
+- **Cleaner Models and Settings layout**: Aligned model action controls into a consistent column, folded loaded status into quiet row metadata, and removed the redundant Settings sidebar status footer.
+- **Automatic activation after download**: Downloading a model in **Settings -> Models** now activates and prepares it automatically once finished, while previously downloaded models remain ready to switch back to with **Use**.
+
+### Fixed
+
+- **Clearer shortcut hints**: Notifications and Settings prompts now show a single shortcut—preferring your connected external keyboard's binding when active and falling back to your default shortcut—instead of appending misleading `+1` counts.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added
