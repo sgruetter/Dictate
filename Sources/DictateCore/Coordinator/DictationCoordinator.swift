@@ -192,6 +192,13 @@ public final class DictationCoordinator {
         recentTranscripts.first?.text
     }
 
+    public var primaryShortcutDisplayString: String? {
+        settings.primaryShortcutDisplayString(
+            connectedKeyboards: availableKeyboards,
+            perKeyboardEnabled: permissions.inputMonitoringGranted
+        )
+    }
+
     private let dependencies: DictationCoordinatorDependencies
     private let timing: DictationTimingConfiguration
     private var gestureEngine = ShortcutGestureEngine()
@@ -209,6 +216,7 @@ public final class DictationCoordinator {
     private var preloadTask: TrackedPreload?
     private var notifyWhenDownloadReady: Set<String> = []
     private var preloadWhenDownloadReady: Set<String> = []
+    private var pendingActivatedModelID: String?
     private var hasPromptedAccessibilityThisSession = false
     private var lastUpdateProbeTimestamp: Duration?
 
@@ -290,6 +298,7 @@ public final class DictationCoordinator {
         isInsertingTranscript = false
         notifyWhenDownloadReady.removeAll()
         preloadWhenDownloadReady.removeAll()
+        pendingActivatedModelID = nil
         for entry in activeDownloads {
             entry.task.cancel()
         }
@@ -445,13 +454,16 @@ public final class DictationCoordinator {
             guard !Task.isCancelled, self.session.run == cancelRun else {
                 return
             }
-            self.scheduleIdleModelUnload()
+            if !self.activatePendingDownloadedModelIfNeeded() {
+                self.scheduleIdleModelUnload()
+            }
         }
     }
 
     public func dismissError() {
         clearRetainedRetrySamples()
         session.apply(.dismissError)
+        activatePendingDownloadedModelIfNeeded()
     }
 
     public func retryLastFailedTranscription() {
@@ -632,6 +644,7 @@ public final class DictationCoordinator {
     }
 
     public func selectModel(_ model: SpeechModelDescriptor) {
+        pendingActivatedModelID = nil
         updateSettings { $0.selectedModelID = model.id }
         preloadModelIfDownloaded(model)
     }
@@ -731,8 +744,20 @@ public final class DictationCoordinator {
                         self.modelStatuses[modelID] = .downloading(progress: min(max(progress, 0), 1))
                     }
                 }
-                guard !Task.isCancelled, self.downloadTasks[modelID]?.token == downloadToken else {
+                try Task.checkCancellation()
+                guard self.downloadTasks[modelID]?.token == downloadToken else {
                     return
+                }
+
+                if self.session.phase == .idle {
+                    self.pendingActivatedModelID = nil
+                    if self.settings.selectedModelID != modelID {
+                        self.settings.selectedModelID = modelID
+                        self.persistSettings()
+                    }
+                    self.cancelPreloadTask()
+                } else {
+                    self.pendingActivatedModelID = modelID
                 }
 
                 let shouldPreload =
@@ -743,7 +768,8 @@ public final class DictationCoordinator {
                 if shouldPreload {
                     self.modelStatuses[modelID] = .preparing
                     try await self.dependencies.speechEngine.loadModel(model)
-                    guard !Task.isCancelled, self.downloadTasks[modelID]?.token == downloadToken else {
+                    try Task.checkCancellation()
+                    guard self.downloadTasks[modelID]?.token == downloadToken else {
                         return
                     }
                 }
@@ -757,9 +783,17 @@ public final class DictationCoordinator {
                     self.session.apply(.dismissError)
                 }
                 if self.notifyWhenDownloadReady.contains(modelID) {
+                    let latestPermissions = await self.dependencies.permissions.currentPermissions()
+                    if self.permissions != latestPermissions {
+                        self.permissions = latestPermissions
+                    }
+                    let latestKeyboards = await self.dependencies.shortcutMonitor.availableKeyboards()
+                    if self.availableKeyboards != latestKeyboards {
+                        self.availableKeyboards = latestKeyboards
+                    }
                     let readyNotice: String
                     let readyBody: String
-                    if let shortcutLabel = self.settings.primaryShortcutDisplayString {
+                    if let shortcutLabel = self.primaryShortcutDisplayString {
                         readyNotice = "\(model.displayName) is ready. Press \(shortcutLabel) to dictate."
                         readyBody = "Press \(shortcutLabel) to start dictating."
                     } else {
@@ -814,6 +848,9 @@ public final class DictationCoordinator {
     }
 
     public func deleteModel(_ model: SpeechModelDescriptor) {
+        if pendingActivatedModelID == model.id {
+            pendingActivatedModelID = nil
+        }
         let pendingDownload = downloadTasks[model.id]?.task
         cancelModelDownload(model)
         let pendingPreload = preloadTask?.modelID == model.id ? preloadTask?.task : nil
@@ -918,7 +955,9 @@ public final class DictationCoordinator {
         // If the user already released the shortcut while permissions were resolving, finish cleanly without opening mic.
         if session.phase == .stopping {
             session.apply(.finish)
-            scheduleIdleModelUnload()
+            if !activatePendingDownloadedModelIfNeeded() {
+                scheduleIdleModelUnload()
+            }
             return
         }
 
@@ -994,7 +1033,9 @@ public final class DictationCoordinator {
         guard samples.count >= timing.minimumAudioSamples, SpeechAudioGate.containsSpeech(samples) else {
             SecureMemory.zero(&samples)
             session.apply(.finish)
-            scheduleIdleModelUnload()
+            if !activatePendingDownloadedModelIfNeeded() {
+                scheduleIdleModelUnload()
+            }
             return
         }
 
@@ -1076,7 +1117,9 @@ public final class DictationCoordinator {
                 return
             }
             session.apply(.finish)
-            scheduleIdleModelUnload()
+            if !activatePendingDownloadedModelIfNeeded() {
+                scheduleIdleModelUnload()
+            }
         } catch is CancellationError {
             SecureMemory.zero(&workingSamples)
             return
@@ -1171,6 +1214,19 @@ public final class DictationCoordinator {
                 }
             }
         }
+    }
+
+    @discardableResult
+    private func activatePendingDownloadedModelIfNeeded() -> Bool {
+        guard session.phase == .idle,
+            let modelID = pendingActivatedModelID,
+            let model = SpeechModelCatalog.model(for: modelID)
+        else {
+            return false
+        }
+        pendingActivatedModelID = nil
+        selectModel(model)
+        return true
     }
 
     private func scheduleIdleModelUnload() {

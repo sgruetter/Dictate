@@ -3,17 +3,27 @@ import Foundation
 public enum SpeechEngineKind: String, Codable, Hashable, Sendable {
     case parakeet
     case whisper
-    case cohere
 }
 
 public enum ParakeetModelVariant: String, Codable, Hashable, Sendable {
     case ultra
-    case v3
-    case v2
 }
 
-public enum CohereModelVariant: String, Codable, Hashable, Sendable {
-    case transcribe2Nano
+public enum SpeechModelStrength: String, Codable, Hashable, Sendable {
+    case accuracy
+    case speed
+    case compact
+
+    public var badgeTitle: String {
+        switch self {
+        case .accuracy:
+            return "Most Accurate"
+        case .speed:
+            return "Fastest"
+        case .compact:
+            return "Compact"
+        }
+    }
 }
 
 public struct SpeechModelDescriptor: Identifiable, Hashable, Sendable {
@@ -22,8 +32,8 @@ public struct SpeechModelDescriptor: Identifiable, Hashable, Sendable {
     public let engine: SpeechEngineKind
     public let parakeetVariant: ParakeetModelVariant?
     public let whisperVariant: String?
-    public let cohereVariant: CohereModelVariant?
     public let approximateSizeMB: Int
+    public let strength: SpeechModelStrength
     public let summary: String
     public let supportedLanguageCodes: [String]
     public let supportsLanguageHint: Bool
@@ -35,8 +45,8 @@ public struct SpeechModelDescriptor: Identifiable, Hashable, Sendable {
         engine: SpeechEngineKind,
         parakeetVariant: ParakeetModelVariant? = nil,
         whisperVariant: String? = nil,
-        cohereVariant: CohereModelVariant? = nil,
         approximateSizeMB: Int,
+        strength: SpeechModelStrength,
         summary: String,
         supportedLanguageCodes: [String],
         supportsLanguageHint: Bool,
@@ -47,8 +57,8 @@ public struct SpeechModelDescriptor: Identifiable, Hashable, Sendable {
         self.engine = engine
         self.parakeetVariant = parakeetVariant
         self.whisperVariant = whisperVariant
-        self.cohereVariant = cohereVariant
         self.approximateSizeMB = approximateSizeMB
+        self.strength = strength
         self.summary = summary
         self.supportedLanguageCodes = supportedLanguageCodes
         self.supportsLanguageHint = supportsLanguageHint
@@ -102,21 +112,11 @@ public enum SpeechModelCatalog {
             engine: .whisper,
             whisperVariant: "large-v3-v20240930_626MB",
             approximateSizeMB: 630,
-            summary:
-                "Highest accuracy for accents, mixed languages, and custom vocabulary across 99 languages.",
+            strength: .accuracy,
+            summary: "Best for accents, mixed languages, and custom terms.",
             supportedLanguageCodes: DictationLanguage.whisperCodes,
             supportsLanguageHint: true,
             isRecommended: true
-        ),
-        SpeechModelDescriptor(
-            id: "cohere-transcribe-2-nano",
-            displayName: "Cohere Transcribe 2.0 Nano",
-            engine: .cohere,
-            cohereVariant: .transcribe2Nano,
-            approximateSizeMB: 570,
-            summary: "Fast Neural Engine model with clean stutter removal across 14 languages.",
-            supportedLanguageCodes: DictationLanguage.cohereCodes,
-            supportsLanguageHint: true
         ),
         SpeechModelDescriptor(
             id: "parakeet-ultra",
@@ -124,28 +124,9 @@ public enum SpeechModelCatalog {
             engine: .parakeet,
             parakeetVariant: .ultra,
             approximateSizeMB: 600,
-            summary: "Fastest multilingual European model with improved int8 accuracy across 25 languages.",
-            supportedLanguageCodes: DictationLanguage.parakeetV3Codes,
-            supportsLanguageHint: false
-        ),
-        SpeechModelDescriptor(
-            id: "parakeet-tdt-v3",
-            displayName: "Parakeet TDT v3",
-            engine: .parakeet,
-            parakeetVariant: .v3,
-            approximateSizeMB: 480,
-            summary: "Fast multilingual European model on Apple Neural Engine. Auto-detects 25 languages.",
-            supportedLanguageCodes: DictationLanguage.parakeetV3Codes,
-            supportsLanguageHint: false
-        ),
-        SpeechModelDescriptor(
-            id: "parakeet-tdt-v2",
-            displayName: "Parakeet TDT v2 (English)",
-            engine: .parakeet,
-            parakeetVariant: .v2,
-            approximateSizeMB: 470,
-            summary: "Fast English-only model on Apple Neural Engine.",
-            supportedLanguageCodes: ["en"],
+            strength: .speed,
+            summary: "Fastest Neural Engine speed for European languages.",
+            supportedLanguageCodes: DictationLanguage.parakeetCodes,
             supportsLanguageHint: false
         ),
         SpeechModelDescriptor(
@@ -154,27 +135,8 @@ public enum SpeechModelCatalog {
             engine: .whisper,
             whisperVariant: "small",
             approximateSizeMB: 250,
-            summary: "Balanced speed and multilingual accuracy across 99 languages with custom vocabulary.",
-            supportedLanguageCodes: DictationLanguage.whisperCodes,
-            supportsLanguageHint: true
-        ),
-        SpeechModelDescriptor(
-            id: "whisper-base",
-            displayName: "Whisper Base",
-            engine: .whisper,
-            whisperVariant: "base",
-            approximateSizeMB: 140,
-            summary: "Lightweight multilingual model for low disk and memory usage.",
-            supportedLanguageCodes: DictationLanguage.whisperCodes,
-            supportsLanguageHint: true
-        ),
-        SpeechModelDescriptor(
-            id: "whisper-tiny",
-            displayName: "Whisper Tiny",
-            engine: .whisper,
-            whisperVariant: "tiny",
-            approximateSizeMB: 75,
-            summary: "Smallest download for quick testing across 99 languages.",
+            strength: .compact,
+            summary: "Lightweight option for lower disk and memory use.",
             supportedLanguageCodes: DictationLanguage.whisperCodes,
             supportsLanguageHint: true
         ),

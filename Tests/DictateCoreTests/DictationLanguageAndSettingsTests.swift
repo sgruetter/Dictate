@@ -4,23 +4,29 @@ import Testing
 
 @Suite("DictationLanguage and Settings")
 struct DictationLanguageAndSettingsTests {
-    @Test("Parakeet ignores explicit language hint while Whisper and Cohere forward supported codes")
+    @Test("Parakeet ignores explicit language hint while Whisper models forward supported codes")
     func engineHintRespectsModelCapabilities() throws {
-        let parakeet = try #require(SpeechModelCatalog.model(for: "parakeet-tdt-v3"))
         let parakeetUltra = try #require(SpeechModelCatalog.model(for: "parakeet-ultra"))
-        let whisper = try #require(SpeechModelCatalog.model(for: "whisper-large-v3-turbo"))
-        let cohere = try #require(SpeechModelCatalog.model(for: "cohere-transcribe-2-nano"))
+        let whisperTurbo = try #require(SpeechModelCatalog.model(for: "whisper-large-v3-turbo"))
+        let whisperSmall = try #require(SpeechModelCatalog.model(for: "whisper-small"))
 
+        #expect(
+            SpeechModelCatalog.all.map(\.id) == [
+                "whisper-large-v3-turbo",
+                "parakeet-ultra",
+                "whisper-small",
+            ]
+        )
+        #expect(whisperTurbo.strength == .accuracy)
+        #expect(parakeetUltra.strength == .speed)
+        #expect(whisperSmall.strength == .compact)
         #expect(SpeechModelCatalog.defaultModelID == "whisper-large-v3-turbo")
         #expect(SpeechModelCatalog.recommendedModel.id == "whisper-large-v3-turbo")
-        #expect(DictationLanguage.engineHint(for: parakeet, selectedCode: "de") == nil)
         #expect(DictationLanguage.engineHint(for: parakeetUltra, selectedCode: "de") == nil)
-        #expect(DictationLanguage.engineHint(for: whisper, selectedCode: "de") == "de")
-        #expect(DictationLanguage.engineHint(for: whisper, selectedCode: "auto") == nil)
-        #expect(DictationLanguage.engineHint(for: whisper, selectedCode: "invalid-lang") == nil)
-        #expect(DictationLanguage.engineHint(for: cohere, selectedCode: "de") == "de")
-        #expect(DictationLanguage.engineHint(for: cohere, selectedCode: "sv") == nil)
-        #expect(DictationLanguage.engineHint(for: cohere, selectedCode: "auto") == nil)
+        #expect(DictationLanguage.engineHint(for: whisperTurbo, selectedCode: "de") == "de")
+        #expect(DictationLanguage.engineHint(for: whisperTurbo, selectedCode: "auto") == nil)
+        #expect(DictationLanguage.engineHint(for: whisperTurbo, selectedCode: "invalid-lang") == nil)
+        #expect(DictationLanguage.engineHint(for: whisperSmall, selectedCode: "fr") == "fr")
     }
 
     @Test("Resilient settings decode falls back cleanly on unknown model or invalid enum values")
@@ -158,7 +164,7 @@ struct DictationLanguageAndSettingsTests {
     func legacyShortcutMigrationAndBindingSanitization() throws {
         let legacyJSON = """
             {
-              "selectedModelID": "parakeet-tdt-v3",
+              "selectedModelID": "parakeet-ultra",
               "shortcut": {
                 "singleModifier": {
                   "_0": "function"
@@ -196,7 +202,76 @@ struct DictationLanguageAndSettingsTests {
         #expect(sanitized[2].shortcut == .keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18"))
 
         let summarySettings = DictationSettings(shortcutBindings: sanitized)
-        #expect(summarySettings.primaryShortcutDisplayString == "Right Option +2")
+        #expect(summarySettings.primaryShortcutDisplayString == "Right Option")
+    }
+
+    @Test("Primary shortcut prefers connected external keyboard, then Any Keyboard, and returns nil when inactive")
+    func primaryShortcutDisplayRespectsConnectedKeyboards() {
+        let builtIn = KeyboardDevice(name: "Apple Internal Keyboard", isBuiltIn: true)
+        let external = KeyboardDevice(
+            name: "NuPhy Air75 V2",
+            isBuiltIn: false,
+            vendorID: 6_645,
+            productID: 12_870
+        )
+        let unconfiguredExternal = KeyboardDevice(
+            name: "USB Keyboard",
+            isBuiltIn: false,
+            vendorID: 1_234,
+            productID: 5_678
+        )
+
+        let settings = DictationSettings(shortcutBindings: [
+            ShortcutBinding(scope: .anyKeyboard, shortcut: .singleModifier(.rightOption)),
+            ShortcutBinding(scope: .specific(builtIn), shortcut: .singleModifier(.function)),
+            ShortcutBinding(
+                scope: .specific(external), shortcut: .keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18")),
+        ])
+
+        #expect(
+            settings.primaryShortcutDisplayString(
+                connectedKeyboards: [builtIn, external],
+                perKeyboardEnabled: true
+            ) == "F18"
+        )
+        #expect(
+            settings.primaryShortcutDisplayString(
+                connectedKeyboards: [builtIn, unconfiguredExternal],
+                perKeyboardEnabled: true
+            ) == "Right Option"
+        )
+        #expect(
+            settings.primaryShortcutDisplayString(
+                connectedKeyboards: [builtIn],
+                perKeyboardEnabled: true
+            ) == "Fn / Globe"
+        )
+        #expect(
+            settings.primaryShortcutDisplayString(
+                connectedKeyboards: [builtIn, external],
+                perKeyboardEnabled: false
+            ) == "Right Option"
+        )
+        #expect(settings.primaryShortcutDisplayString == "Right Option")
+
+        let externalOnly = DictationSettings(shortcutBindings: [
+            ShortcutBinding(
+                scope: .specific(external),
+                shortcut: .keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18")
+            )
+        ])
+        #expect(
+            externalOnly.primaryShortcutDisplayString(
+                connectedKeyboards: [builtIn],
+                perKeyboardEnabled: true
+            ) == nil
+        )
+        #expect(
+            externalOnly.primaryShortcutDisplayString(
+                connectedKeyboards: [builtIn, external],
+                perKeyboardEnabled: false
+            ) == nil
+        )
     }
 
     @Test("KeyboardDevice builds stable IDs for built-in and external keyboards")
@@ -259,19 +334,10 @@ struct DictationLanguageAndSettingsTests {
         #expect(layout.whisperModelFolder(for: ".hidden") == nil)
         #expect(layout.whisperModelFolder(for: "small") != nil)
 
-        let validChild = layout.parakeetModelDirectory(for: .v3)
         let ultraChild = layout.parakeetModelDirectory(for: .ultra)
-        let cohereChild = layout.cohereModelDirectory(for: .transcribe2Nano)
-        try FileManager.default.createDirectory(at: validChild, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: ultraChild, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: cohereChild, withIntermediateDirectories: true)
-        #expect(validChild.lastPathComponent == "parakeet-tdt-0.6b-v3")
         #expect(ultraChild.lastPathComponent == "parakeet-ultra")
-        #expect(cohereChild.deletingLastPathComponent().lastPathComponent == "cohere-transcribe-2.0-nano")
-        #expect(cohereChild.lastPathComponent == "q8")
-        #expect(layout.isContainedModelDirectory(validChild) == true)
         #expect(layout.isContainedModelDirectory(ultraChild) == true)
-        #expect(layout.isContainedModelDirectory(cohereChild) == true)
         #expect(layout.isContainedModelDirectory(outsideDir) == false)
 
         let symlinkedChild = layout.parakeetRootDirectory.appendingPathComponent("escaped", isDirectory: true)

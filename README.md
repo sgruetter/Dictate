@@ -22,7 +22,7 @@
 - **Fully local.** Speech recognition runs on-device on Apple Silicon CoreML. No account, no subscription, and no telemetry.
 - **Simple to use anywhere.** Press your shortcut, speak, and release (or tap again). Text is pasted into any app, browser, editor, or terminal without overwriting your clipboard.
 - **Flexible shortcuts.** Use `Auto` (tap for hands-free, hold to speak), `Hold`, or `Toggle`, and press `Escape` anytime to cancel. Bind single modifiers, key combos, or `F1`–`F20` globally or per keyboard.
-- **Easy to tailor to your setup.** Switch between local `Whisper`, `Cohere`, and `Parakeet` models, choose a microphone and language, add custom vocabulary, and toggle filler removal, auto-punctuation, or spoken formatting commands.
+- **Easy to tailor to your setup.** Pick from three curated local models (**Whisper Large v3 Turbo**, **Parakeet Ultra**, and **Whisper Small**), choose a microphone and language, add custom vocabulary, and toggle filler removal, auto-punctuation, or spoken formatting commands.
 - **Lightweight menu-bar app.** Runs quietly in the background with a small floating HUD that does not steal focus, automatic idle model unloading, and optional signed updates.
 
 ---

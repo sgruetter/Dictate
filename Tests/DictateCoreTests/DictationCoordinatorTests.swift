@@ -137,6 +137,7 @@ private actor FakeSpeechEngine: SpeechTranscribing {
                 downloadGate = continuation
             }
         }
+        try Task.checkCancellation()
         if shouldFailNextDownload {
             shouldFailNextDownload = false
             throw SpeechEngineError.downloadFailed("Network unavailable")
@@ -283,6 +284,10 @@ private actor FakeShortcutMonitor: ShortcutListening {
 
     func availableKeyboards() async -> [KeyboardDevice] {
         keyboards
+    }
+
+    func setKeyboards(_ keyboards: [KeyboardDevice]) {
+        self.keyboards = keyboards
     }
 
     func setSuspended(_ suspended: Bool) async {
@@ -782,7 +787,7 @@ struct DictationCoordinatorTests {
         // Start with a non-recommended model selected while no models exist on disk.
         let fixture = CoordinatorFixture(
             settings: DictationSettings(
-                selectedModelID: "whisper-tiny",
+                selectedModelID: "whisper-small",
                 modelUnloadDelay: .never
             )
         )
@@ -1355,39 +1360,54 @@ struct DictationCoordinatorTests {
         #expect(fixture.coordinator.recentTranscripts.isEmpty)
     }
 
-    @Test("Downloading an unselected model does not preload it, and cancelling a preload clears preparing status")
-    func downloadUnselectedAndCancelPreloadLifecycle() async throws {
+    @Test("Downloading a model selects and preloads it automatically, while cancelling preserves the active model")
+    func downloadAutoSelectsAndCancelPreloadLifecycle() async throws {
+        let defaultModel = SpeechModelCatalog.defaultModel
         let ultra = try #require(SpeechModelCatalog.model(for: "parakeet-ultra"))
-        let cohere = try #require(SpeechModelCatalog.model(for: "cohere-transcribe-2-nano"))
+        let small = try #require(SpeechModelCatalog.model(for: "whisper-small"))
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .minutes15))
         await fixture.coordinator.bootstrap()
         #expect(
             await fixture.waitUntil {
-                fixture.coordinator.modelStatuses[SpeechModelCatalog.defaultModelID] == .loaded
+                fixture.coordinator.modelStatuses[defaultModel.id] == .loaded
             }
         )
 
-        // Downloading a non-selected model leaves it downloaded without preloading or evicting the active model.
+        await fixture.speech.setPauseNextDownload(true)
         fixture.coordinator.downloadModel(ultra)
-        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .downloaded })
-        #expect(fixture.coordinator.modelStatuses[SpeechModelCatalog.defaultModelID] == .loaded)
-
-        // Switching away from a model that is still preparing (even to an already-loaded model)
-        // resets the cancelled model's status back to downloaded.
-        await fixture.speech.setPauseNextLoad(true)
-        fixture.coordinator.selectModel(ultra)
-        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .preparing })
-
-        let defaultModel = SpeechModelCatalog.defaultModel
-        fixture.coordinator.selectModel(defaultModel)
-        await fixture.speech.resumePausedLoad()
-        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .downloaded })
+        #expect(
+            await fixture.waitUntil {
+                fixture.coordinator.modelStatuses[ultra.id] == .downloading(progress: 0.5)
+            }
+        )
+        #expect(fixture.coordinator.settings.selectedModelID == defaultModel.id)
+        fixture.coordinator.cancelModelDownload(ultra)
+        await fixture.speech.resumePausedDownload()
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .notDownloaded })
+        #expect(fixture.coordinator.settings.selectedModelID == defaultModel.id)
         #expect(fixture.coordinator.modelStatuses[defaultModel.id] == .loaded)
 
-        // Switching to another downloaded model also clears any prior preparing state and loads the new target.
-        await fixture.speech.setStatus(.downloaded, for: cohere.id)
-        fixture.coordinator.selectModel(cohere)
-        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[cohere.id] == .loaded })
+        fixture.coordinator.downloadModel(ultra)
+        #expect(
+            await fixture.waitUntil {
+                fixture.coordinator.settings.selectedModelID == ultra.id
+                    && fixture.coordinator.modelStatuses[ultra.id] == .loaded
+            }
+        )
+        #expect(fixture.coordinator.modelStatuses[defaultModel.id] == .downloaded)
+
+        await fixture.speech.setPauseNextLoad(true)
+        fixture.coordinator.selectModel(defaultModel)
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[defaultModel.id] == .preparing })
+
+        fixture.coordinator.selectModel(ultra)
+        await fixture.speech.resumePausedLoad()
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[defaultModel.id] == .downloaded })
+        #expect(fixture.coordinator.modelStatuses[ultra.id] == .loaded)
+
+        await fixture.speech.setStatus(.downloaded, for: small.id)
+        fixture.coordinator.selectModel(small)
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[small.id] == .loaded })
     }
 
     @Test("Silent recording skips speech engine and inserts nothing")
@@ -1431,5 +1451,77 @@ struct DictationCoordinatorTests {
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
         #expect(fixture.coordinator.isInsertingTranscript == false)
         #expect(fixture.coordinator.isHUDVisible == false)
+    }
+
+    @Test("Model-ready notification uses the connected external keyboard shortcut without +N suffix")
+    func readyNotificationUsesConnectedKeyboardShortcut() async {
+        let builtIn = KeyboardDevice(name: "Apple Internal Keyboard", isBuiltIn: true)
+        let external = KeyboardDevice(
+            name: "NuPhy Air75 V2",
+            isBuiltIn: false,
+            vendorID: 6_645,
+            productID: 12_870
+        )
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                shortcutBindings: [
+                    ShortcutBinding(scope: .anyKeyboard, shortcut: .singleModifier(.rightOption)),
+                    ShortcutBinding(
+                        scope: .specific(external),
+                        shortcut: .keyCombo(keyCode: 0x4F, modifiers: [], keyLabel: "F18")
+                    ),
+                ],
+                modelUnloadDelay: .never
+            )
+        )
+        await fixture.shortcuts.setKeyboards([builtIn, external])
+        await fixture.speech.setStatus(.notDownloaded, for: SpeechModelCatalog.defaultModelID)
+        await fixture.coordinator.bootstrap()
+
+        #expect(fixture.coordinator.primaryShortcutDisplayString == "F18")
+
+        fixture.coordinator.startDictation()
+        let notified = await fixture.waitUntil {
+            await fixture.notifier.messages.last?.title.contains("Ready") == true
+        }
+        #expect(notified)
+
+        let readyMessage = await fixture.notifier.messages.last
+        #expect(readyMessage?.body == "Press F18 to start dictating.")
+        #expect(fixture.coordinator.transientNotice?.contains("Press F18 to dictate.") == true)
+
+        await fixture.shortcuts.setKeyboards([builtIn])
+        await fixture.coordinator.refreshEnvironment()
+        #expect(fixture.coordinator.primaryShortcutDisplayString == "Right Option")
+    }
+
+    @Test("Download finishing during active dictation defers model activation until the session ends")
+    func downloadDuringActiveSessionDefersActivation() async throws {
+        let defaultModel = SpeechModelCatalog.defaultModel
+        let ultra = try #require(SpeechModelCatalog.model(for: "parakeet-ultra"))
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .minutes15))
+        await fixture.coordinator.bootstrap()
+        #expect(
+            await fixture.waitUntil {
+                fixture.coordinator.modelStatuses[defaultModel.id] == .loaded
+            }
+        )
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        fixture.coordinator.downloadModel(ultra)
+        #expect(await fixture.waitUntil { fixture.coordinator.modelStatuses[ultra.id] == .downloaded })
+        #expect(fixture.coordinator.settings.selectedModelID == defaultModel.id)
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(
+            await fixture.waitUntil {
+                fixture.coordinator.settings.selectedModelID == ultra.id
+                    && fixture.coordinator.modelStatuses[ultra.id] == .loaded
+            }
+        )
     }
 }

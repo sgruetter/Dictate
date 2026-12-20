@@ -20,28 +20,10 @@ public struct ModelStorageLayout: Sendable {
         rootDirectory.appendingPathComponent("whisper", isDirectory: true)
     }
 
-    public var cohereRootDirectory: URL {
-        rootDirectory.appendingPathComponent("cohere", isDirectory: true)
-    }
-
     public func parakeetModelDirectory(for variant: ParakeetModelVariant) -> URL {
         switch variant {
         case .ultra:
             return parakeetRootDirectory.appendingPathComponent("parakeet-ultra", isDirectory: true)
-        case .v3:
-            return parakeetRootDirectory.appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
-        case .v2:
-            return parakeetRootDirectory.appendingPathComponent("parakeet-tdt-0.6b-v2", isDirectory: true)
-        }
-    }
-
-    public func cohereModelDirectory(for variant: CohereModelVariant) -> URL {
-        switch variant {
-        case .transcribe2Nano:
-            return
-                cohereRootDirectory
-                .appendingPathComponent("cohere-transcribe-2.0-nano", isDirectory: true)
-                .appendingPathComponent("q8", isDirectory: true)
         }
     }
 

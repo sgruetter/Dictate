@@ -58,10 +58,11 @@ struct DictationTextPipelineTests {
     }
 
     @Test("Applies custom vocabulary after filler removal so lowercase terms stay lowercase")
-    func vocabularyRunsAfterFillerRemoval() throws {
-        let englishModel = try #require(SpeechModelCatalog.model(for: "parakeet-tdt-v2"))
+    func vocabularyRunsAfterFillerRemoval() {
+        let model = SpeechModelCatalog.defaultModel
         let settings = DictationSettings(
-            selectedModelID: englishModel.id,
+            selectedModelID: model.id,
+            languageCode: "en",
             removeFillerWords: true,
             vocabulary: [
                 VocabularyEntry(spoken: "pnpm", replacement: "pnpm"),
@@ -71,7 +72,7 @@ struct DictationTextPipelineTests {
 
         let result = DictationTextPipeline.process(
             "Um, pnpm works alongside swift pm.",
-            model: englishModel,
+            model: model,
             settings: settings
         )
         #expect(result == "pnpm works alongside SwiftPM.")

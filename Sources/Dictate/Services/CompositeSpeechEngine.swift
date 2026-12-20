@@ -17,14 +17,12 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
 
     private let fluidAudio: FluidAudioEngine
     private let whisperKit: WhisperKitEngine
-    private let cohere: CohereEngine
     private var loadGeneration: UInt64 = 0
     private var activeLoad: LoadSlot?
 
     public init(layout: ModelStorageLayout = ModelStorageLayout()) {
         self.fluidAudio = FluidAudioEngine(layout: layout)
         self.whisperKit = WhisperKitEngine(layout: layout)
-        self.cohere = CohereEngine(layout: layout)
     }
 
     public func status(for model: SpeechModelDescriptor) async -> SpeechModelStatus {
@@ -33,8 +31,6 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
             return await fluidAudio.status(for: model)
         case .whisper:
             return await whisperKit.status(for: model)
-        case .cohere:
-            return await cohere.status(for: model)
         }
     }
 
@@ -47,8 +43,6 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
             try await fluidAudio.downloadModel(model, onProgress: onProgress)
         case .whisper:
             try await whisperKit.downloadModel(model, onProgress: onProgress)
-        case .cohere:
-            try await cohere.downloadModel(model, onProgress: onProgress)
         }
     }
 
@@ -64,8 +58,6 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
             try await fluidAudio.deleteModel(model)
         case .whisper:
             try await whisperKit.deleteModel(model)
-        case .cohere:
-            try await cohere.deleteModel(model)
         }
     }
 
@@ -110,7 +102,6 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
         }
         await fluidAudio.unloadAllModels()
         await whisperKit.unloadAllModels()
-        await cohere.unloadAllModels()
     }
 
     public func transcribe(
@@ -135,12 +126,6 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
                 model: model,
                 languageCode: languageCode,
                 vocabulary: vocabulary
-            )
-        case .cohere:
-            return try await cohere.transcribe(
-                samples: samples,
-                model: model,
-                languageCode: languageCode
             )
         }
     }
@@ -182,22 +167,14 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
         switch model.engine {
         case .parakeet:
             await whisperKit.unloadAllModels()
-            await cohere.unloadAllModels()
             try checkGeneration(generation)
             try await fluidAudio.loadModel(model)
             try await verifyGenerationOrUnload(generation) { await self.fluidAudio.unloadAllModels() }
         case .whisper:
             await fluidAudio.unloadAllModels()
-            await cohere.unloadAllModels()
             try checkGeneration(generation)
             try await whisperKit.loadModel(model)
             try await verifyGenerationOrUnload(generation) { await self.whisperKit.unloadAllModels() }
-        case .cohere:
-            await fluidAudio.unloadAllModels()
-            await whisperKit.unloadAllModels()
-            try checkGeneration(generation)
-            try await cohere.loadModel(model)
-            try await verifyGenerationOrUnload(generation) { await self.cohere.unloadAllModels() }
         }
     }
 

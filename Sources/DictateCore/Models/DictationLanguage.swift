@@ -15,17 +15,11 @@ public struct DictationLanguageOption: Identifiable, Hashable, Sendable {
 public enum DictationLanguage {
     public static let autoCode = "auto"
 
-    // 25 European languages supported by NVIDIA Parakeet TDT v3 and Parakeet Ultra (auto-detected by the model).
-    public static let parakeetV3Codes: [String] = [
+    // 25 European languages supported by Parakeet Ultra (auto-detected by the model).
+    public static let parakeetCodes: [String] = [
         "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr",
         "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro",
         "ru", "sk", "sl", "sv", "uk",
-    ]
-
-    // 14 languages supported by Cohere Transcribe 2.0 Nano (auto-detected or explicitly hinted).
-    public static let cohereCodes: [String] = [
-        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl",
-        "pl", "pt", "vi", "zh",
     ]
 
     // Whisper multilingual ISO-639-1 language codes.

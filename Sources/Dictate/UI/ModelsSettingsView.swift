@@ -82,11 +82,14 @@ struct ModelsSettingsView: View {
             return "\(coordinator.activeModel.displayName) transcribes English only."
         }
         return
-            "Auto-detects \(coordinator.activeModel.supportedLanguageCodes.count) European languages. Choose a Whisper or Cohere model below to set a specific language."
+            "Auto-detects \(coordinator.activeModel.supportedLanguageCodes.count) European languages. Choose a Whisper model below to set a specific language."
     }
 }
 
 private struct ModelRowView: View {
+    private static let primaryActionWidth: CGFloat = 84
+    private static let trailingIconSlotWidth: CGFloat = 24
+
     let model: SpeechModelDescriptor
     let status: SpeechModelStatus
     let isSelected: Bool
@@ -96,28 +99,26 @@ private struct ModelRowView: View {
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text(model.displayName)
                         .font(.headline)
 
-                    if model.isRecommended, !isSelected {
-                        badge("Recommended", tint: .accentColor)
-                    }
-
-                    if status == .loaded {
-                        badge("Loaded", tint: .green)
-                    }
+                    badge(model.strength.badgeTitle, tint: strengthTint(for: model.strength))
                 }
 
-                Text("\(model.languageBadge) · ~\(model.approximateSizeMB) MB · \(model.summary)")
+                Text(model.summary)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
+                Text(metadataLine)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+
                 if case .failed(let errorMessage) = status {
                     Text(errorMessage)
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundStyle(.red)
                 }
             }
@@ -129,64 +130,109 @@ private struct ModelRowView: View {
         .padding(.vertical, 4)
     }
 
+    private var metadataLine: String {
+        let base = "\(model.languageBadge) · ~\(model.approximateSizeMB) MB"
+        return status == .loaded ? "\(base) · Loaded" : base
+    }
+
     @ViewBuilder
     private var actionControls: some View {
         switch status {
         case .notDownloaded, .failed:
-            Button("Download", action: onDownload)
+            HStack(spacing: 8) {
+                Button(action: onDownload) {
+                    Text("Download")
+                        .frame(maxWidth: .infinity)
+                }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .frame(width: Self.primaryActionWidth)
+
+                trailingIconSpacer
+            }
 
         case .downloading(let progress):
             HStack(spacing: 8) {
                 ProgressView(value: progress)
-                    .frame(width: 72)
-                Text("\(Int(progress * 100))%")
-                    .font(.subheadline.monospacedDigit())
-                    .frame(width: 36, alignment: .trailing)
-                Button("Cancel", action: onCancelDownload)
-                    .controlSize(.small)
+                    .frame(width: 64)
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, alignment: .trailing)
+                Button(action: onCancelDownload) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .frame(width: Self.trailingIconSlotWidth)
+                .help("Cancel download")
             }
 
         case .preparing:
             HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Preparing…")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Preparing…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize()
+
+                trailingIconSpacer
             }
 
         case .downloaded, .loaded:
             HStack(spacing: 8) {
                 if isSelected {
                     Label("Active", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.green.opacity(0.12), in: Capsule())
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(.green)
+                        .frame(width: Self.primaryActionWidth)
                 } else {
-                    Button("Use", action: onSelect)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    Button(action: onSelect) {
+                        Text("Use")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .frame(width: Self.primaryActionWidth)
                 }
 
                 Button(role: .destructive, action: onDelete) {
                     Image(systemName: "trash")
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
+                .frame(width: Self.trailingIconSlotWidth)
                 .help("Delete local model files")
             }
         }
     }
 
+    private var trailingIconSpacer: some View {
+        Color.clear
+            .frame(width: Self.trailingIconSlotWidth, height: 1)
+            .accessibilityHidden(true)
+    }
+
+    private func strengthTint(for strength: SpeechModelStrength) -> Color {
+        switch strength {
+        case .accuracy:
+            return .accentColor
+        case .speed:
+            return .indigo
+        case .compact:
+            return .teal
+        }
+    }
+
     private func badge(_ text: String, tint: Color) -> some View {
         Text(text)
-            .font(.subheadline.weight(.medium))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2.5)
-            .background(tint.opacity(0.13), in: Capsule())
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
             .foregroundStyle(tint)
     }
 }

@@ -157,7 +157,7 @@ struct VocabularySettingsView: View {
     }
 
     private var testFieldPrompt: String {
-        if let shortcut = coordinator.settings.primaryShortcutDisplayString {
+        if let shortcut = coordinator.primaryShortcutDisplayString {
             return "Click here and press \(shortcut) to test your vocabulary…"
         }
         return "Click here and start dictation to test your vocabulary…"

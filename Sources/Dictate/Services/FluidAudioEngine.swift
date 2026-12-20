@@ -156,9 +156,7 @@ public actor FluidAudioEngine {
             preparedSamples = samples
         }
 
-        if let variant = model.parakeetVariant, variant != .v2 {
-            await manager.setCustomVocabulary(Self.customVocabularyTerms(from: vocabulary))
-        }
+        await manager.setCustomVocabulary(Self.customVocabularyTerms(from: vocabulary))
 
         do {
             let layers = await manager.decoderLayerCount
@@ -177,10 +175,6 @@ public actor FluidAudioEngine {
         switch variant {
         case .ultra:
             return .ultra
-        case .v3:
-            return .v3
-        case .v2:
-            return .v2
         }
     }
 

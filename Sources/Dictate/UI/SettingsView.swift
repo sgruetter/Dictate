@@ -26,14 +26,11 @@ struct SettingsView: View {
                 }
             }
             .listStyle(.sidebar)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                SidebarStatusFooter(coordinator: coordinator)
-            }
             .background {
                 SidebarCollapseLockView()
             }
             .toolbar(removing: .sidebarToggle)
-            // Keep column width outermost so `.safeAreaInset` and `.toolbar(removing:)` do not reset it.
+            // Keep column width outermost so `.toolbar(removing:)` does not reset it.
             .navigationSplitViewColumnWidth(225)
         } detail: {
             detailContent
@@ -259,67 +256,6 @@ private struct SidebarRowView: View {
             return showAttentionBadge ? .orange : .green
         case .about:
             return .teal
-        }
-    }
-}
-
-private struct SidebarStatusFooter: View {
-    let coordinator: DictationCoordinator
-
-    var body: some View {
-        Button {
-            coordinator.selectedSettingsTab = coordinator.hasMissingPermissions ? .permissions : .models
-        } label: {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 7, height: 7)
-                Text(statusLabel)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 16)
-    }
-
-    private var statusColor: Color {
-        if coordinator.hasMissingPermissions {
-            return .orange
-        }
-        switch coordinator.activeModelStatus {
-        case .downloading, .preparing:
-            return .blue
-        case .downloaded, .loaded:
-            return .green
-        case .failed:
-            return .red
-        case .notDownloaded:
-            return .secondary
-        }
-    }
-
-    private var statusLabel: String {
-        if coordinator.hasMissingPermissions {
-            return "Permissions needed"
-        }
-        switch coordinator.activeModelStatus {
-        case .downloading(let progress):
-            return "Downloading (\(Int((progress * 100).rounded()))%)"
-        case .preparing:
-            return "Preparing…"
-        case .downloaded, .loaded:
-            return "Ready"
-        case .failed:
-            return "Model error"
-        case .notDownloaded:
-            return "Model not downloaded"
         }
     }
 }

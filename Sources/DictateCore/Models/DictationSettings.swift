@@ -195,14 +195,41 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     }
 
     public var primaryShortcutDisplayString: String? {
+        primaryShortcutDisplayString(connectedKeyboards: nil, perKeyboardEnabled: true)
+    }
+
+    public func primaryShortcutDisplayString(
+        connectedKeyboards: [KeyboardDevice]?,
+        perKeyboardEnabled: Bool = true
+    ) -> String? {
         guard !shortcutBindings.isEmpty else {
             return nil
         }
-        let primary = anyKeyboardBindings.first ?? shortcutBindings[0]
-        if shortcutBindings.count == 1 {
-            return primary.shortcut.displayString
+        guard perKeyboardEnabled else {
+            return anyKeyboardBindings.first?.shortcut.displayString
         }
-        return "\(primary.shortcut.displayString) +\(shortcutBindings.count - 1)"
+        guard let connectedKeyboards else {
+            return (anyKeyboardBindings.first ?? shortcutBindings.first)?.shortcut.displayString
+        }
+
+        func firstSpecificShortcut(for keyboards: [KeyboardDevice]) -> String? {
+            for keyboard in keyboards {
+                if let specific = shortcutBindings.first(where: { $0.scope.keyboardID == keyboard.id }) {
+                    return specific.shortcut.displayString
+                }
+            }
+            return nil
+        }
+
+        let externalKeyboards = connectedKeyboards.filter { !$0.isBuiltIn }
+        let preferredKeyboards = externalKeyboards.isEmpty ? connectedKeyboards : externalKeyboards
+        if let preferred = firstSpecificShortcut(for: preferredKeyboards) {
+            return preferred
+        }
+        if let fallback = anyKeyboardBindings.first {
+            return fallback.shortcut.displayString
+        }
+        return firstSpecificShortcut(for: connectedKeyboards)
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
