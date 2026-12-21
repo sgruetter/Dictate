@@ -1675,14 +1675,14 @@ struct DictationCoordinatorTests {
         fixture.coordinator.startDictation()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
 
-        // First poll at 3 s runs pass 1 (builds hypothesis, does not commit yet).
-        await fixture.advanceClock(by: .seconds(3))
+        // First poll runs pass 1 (builds hypothesis, does not commit yet).
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
         #expect(await fixture.inserter.insertedTexts.isEmpty)
 
         // Add 3 s of new speech and advance to pass 2 -> confirms and pastes first sentence mid-session.
         await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
-        await fixture.advanceClock(by: .seconds(3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is done."] })
         #expect(await fixture.audio.trimOffsets == [36_800])
 
@@ -1744,19 +1744,19 @@ struct DictationCoordinatorTests {
         fixture.coordinator.startDictation()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
 
-        await fixture.advanceClock(by: .seconds(3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
 
         // User switches to Safari before the second pass commits.
         await fixture.inserter.setActiveTargetApp(browserApp)
         await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
-        await fixture.advanceClock(by: .seconds(3))
-        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 2 })
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
+        #expect(await fixture.waitUntil { await fixture.audio.trimOffsets.count == 1 })
         #expect(await fixture.inserter.insertedTexts.isEmpty)
 
-        // User returns to Notes; buffered sentence flushes within 1 s without waiting for stop.
+        // User returns to Notes; wait until silence, continuous, and pending-flush timers are all armed before advancing.
         await fixture.inserter.setActiveTargetApp(notesApp)
-        await fixture.advanceClock(by: .seconds(1))
+        await fixture.advanceClock(by: .seconds(1), waitingForAtLeast: 3)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is ready."] })
 
         fixture.coordinator.stopDictation()
@@ -1809,10 +1809,10 @@ struct DictationCoordinatorTests {
         fixture.coordinator.startDictation()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
 
-        await fixture.advanceClock(by: .seconds(3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
         await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
-        await fixture.advanceClock(by: .seconds(3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is pasted."] })
 
         // Switch away to Safari and stop there -> remaining tail must not paste into Safari.
@@ -1866,10 +1866,10 @@ struct DictationCoordinatorTests {
         fixture.coordinator.startDictation()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
 
-        await fixture.advanceClock(by: .seconds(3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
         await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
-        await fixture.advanceClock(by: .seconds(3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence already pasted."] })
 
         await fixture.speech.setFailNext(true)
@@ -1930,14 +1930,14 @@ struct DictationCoordinatorTests {
         fixture.coordinator.startDictation()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
 
-        await fixture.advanceClock(by: .seconds(3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
 
         // Switch away so the commit buffers instead of pasting, then cancel with Escape.
         await fixture.inserter.setActiveTargetApp(browserApp)
         await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
-        await fixture.advanceClock(by: .seconds(3))
-        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 2 })
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
+        #expect(await fixture.waitUntil { await fixture.audio.trimOffsets.count == 1 })
 
         fixture.coordinator.cancelDictation()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
@@ -2029,16 +2029,16 @@ struct DictationCoordinatorTests {
         fixture.coordinator.startDictation()
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
 
-        await fixture.advanceClock(by: .milliseconds(1200))
+        await fixture.advanceClock(by: .milliseconds(1200), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
 
         await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 2))
-        await fixture.advanceClock(by: .milliseconds(1200))
+        await fixture.advanceClock(by: .milliseconds(1200), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is done."] })
 
         // Remaining buffer after trim is below 5 s; appending 1.5 s reaches the 3 s ongoing threshold and commits sentence 2 immediately.
         await fixture.audio.appendSamples(Array(repeating: 0.25, count: 24_000))
-        await fixture.advanceClock(by: .milliseconds(1200))
+        await fixture.advanceClock(by: .milliseconds(1200), waitingForAtLeast: 2)
         #expect(
             await fixture.waitUntil {
                 await fixture.inserter.insertedTexts == [
