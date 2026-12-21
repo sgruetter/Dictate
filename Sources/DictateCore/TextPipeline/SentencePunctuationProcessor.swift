@@ -127,7 +127,8 @@ public enum SentencePunctuationProcessor {
     public static func apply(
         to text: String,
         languages: [String]? = nil,
-        vocabulary: [VocabularyEntry] = []
+        vocabulary: [VocabularyEntry] = [],
+        finalizeTerminalPunctuation: Bool = true
     ) -> String {
         guard !text.isEmpty else {
             return text
@@ -143,18 +144,20 @@ public enum SentencePunctuationProcessor {
         var processedLines: [String] = []
         processedLines.reserveCapacity(lines.count)
 
-        for rawLine in lines {
+        for (index, rawLine) in lines.enumerated() {
             let line = String(rawLine)
             guard !line.trimmingCharacters(in: .whitespaces).isEmpty else {
                 processedLines.append(line)
                 continue
             }
+            let isLastLine = index == lines.count - 1
             processedLines.append(
                 processLine(
                     line,
                     allowEnglish: allowEnglish,
                     allowGerman: allowGerman,
-                    standaloneVocabulary: standaloneVocabulary
+                    standaloneVocabulary: standaloneVocabulary,
+                    finalizeTerminalPunctuation: finalizeTerminalPunctuation || !isLastLine
                 )
             )
         }
@@ -162,11 +165,54 @@ public enum SentencePunctuationProcessor {
         return processedLines.joined(separator: "\n")
     }
 
+    /// Returns `true` when `token` terminates a sentence rather than an abbreviation, initial,
+    /// decimal, or ellipsis.
+    public static func isSentenceTerminatingToken(_ token: String) -> Bool {
+        let trimmed = stripTrailingWrappers(token.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let lastChar = trimmed.last else {
+            return false
+        }
+        if lastChar == "!" || lastChar == "?" {
+            return true
+        }
+        guard lastChar == "." else {
+            return false
+        }
+        if trimmed.hasSuffix("..") {
+            return false
+        }
+        let body = trimmed.dropLast()
+        guard !body.isEmpty else {
+            return false
+        }
+        // Reject numbered list markers ("1.") and decimals ("3.14.").
+        if body.allSatisfy(\.isNumber) {
+            return false
+        }
+        var letterStart = body.endIndex
+        while letterStart > body.startIndex {
+            let prev = body.index(before: letterStart)
+            guard body[prev].isLetter else {
+                break
+            }
+            letterStart = prev
+        }
+        let trailingLetters = body[letterStart..<body.endIndex]
+        guard !trailingLetters.isEmpty else {
+            return false
+        }
+        if trailingLetters.count == 1 {
+            return false
+        }
+        return !nonTerminalAbbreviations.contains(trailingLetters.lowercased())
+    }
+
     private static func processLine(
         _ line: String,
         allowEnglish: Bool,
         allowGerman: Bool,
-        standaloneVocabulary: Set<String>
+        standaloneVocabulary: Set<String>,
+        finalizeTerminalPunctuation: Bool
     ) -> String {
         let listContentStart = listItemContentStart(in: line)
         let isListItem = listContentStart != nil
@@ -186,7 +232,7 @@ public enum SentencePunctuationProcessor {
         )
 
         // Append terminal punctuation only on the final unterminated segment when it is a prose clause.
-        if !endsWithTerminalOrOpenPunctuation(updated) {
+        if finalizeTerminalPunctuation, !endsWithTerminalOrOpenPunctuation(updated) {
             let trailingSegment = lastSentenceSegment(in: updated)
             if isLikelyQuestion(trailingSegment, allowEnglish: allowEnglish, allowGerman: allowGerman) {
                 updated = appendTerminal("?", to: updated)

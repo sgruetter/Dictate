@@ -23,43 +23,112 @@ public enum AudioCaptureError: LocalizedError, Sendable {
 }
 
 private final class SampleAccumulator: Sendable {
-    // Cap continuous recording at 30 minutes of 16 kHz mono audio (~115 MB) to bound memory use.
+    private struct Storage: Sendable {
+        var baseSampleOffset: Int = 0
+        var samples: [Float]
+    }
+
+    // Cap uncommitted audio at 30 minutes of 16 kHz mono PCM (~115 MB) to bound memory use.
     private static let maxSamples = 16_000 * 60 * 30
     // Preallocate 30 seconds of 16 kHz audio to avoid heap reallocations during typical utterances.
     private static let initialCapacity = 16_000 * 30
-    private let samples: OSAllocatedUnfairLock<[Float]>
+    private let state: OSAllocatedUnfairLock<Storage>
 
     init() {
         var buffer: [Float] = []
         buffer.reserveCapacity(Self.initialCapacity)
-        self.samples = OSAllocatedUnfairLock(initialState: buffer)
+        self.state = OSAllocatedUnfairLock(initialState: Storage(samples: buffer))
     }
 
     func append(_ buffer: UnsafeBufferPointer<Float>) {
-        samples.withLockUnchecked { storage in
-            let remaining = Self.maxSamples - storage.count
+        state.withLockUnchecked { storage in
+            let remaining = Self.maxSamples - storage.samples.count
             guard remaining > 0 else {
                 return
             }
             if buffer.count <= remaining {
-                storage.append(contentsOf: buffer)
+                storage.samples.append(contentsOf: buffer)
             } else {
-                storage.append(contentsOf: buffer.prefix(remaining))
+                storage.samples.append(contentsOf: buffer.prefix(remaining))
             }
         }
     }
 
+    func bufferedCount() -> Int {
+        state.withLock { $0.samples.count }
+    }
+
+    func snapshot() -> AudioCaptureSnapshot {
+        // Allocate outside the lock so CoreAudio's render thread is never forced into a CoW copy on next append.
+        let estimated = bufferedCount()
+        var copy = [Float](repeating: 0, count: max(1, estimated + 4_096))
+        let result: (baseOffset: Int, count: Int, fallbackCopy: [Float]?) = state.withLockUnchecked { storage in
+            let count = storage.samples.count
+            guard count > 0 else {
+                return (storage.baseSampleOffset, 0, nil)
+            }
+            if count <= copy.count {
+                storage.samples.withUnsafeBufferPointer { source in
+                    copy.withUnsafeMutableBufferPointer { dest in
+                        if let srcBase = source.baseAddress, let dstBase = dest.baseAddress {
+                            dstBase.update(from: srcBase, count: count)
+                        }
+                    }
+                }
+                return (storage.baseSampleOffset, count, nil)
+            }
+            // Rare fallback if capture outgrew the preallocation window between locks.
+            var grown: [Float] = []
+            grown.reserveCapacity(count)
+            grown.append(contentsOf: storage.samples)
+            return (storage.baseSampleOffset, count, grown)
+        }
+        if let fallbackCopy = result.fallbackCopy {
+            return AudioCaptureSnapshot(baseSampleOffset: result.baseOffset, samples: fallbackCopy)
+        }
+        if result.count < copy.count {
+            copy.removeLast(copy.count - result.count)
+        }
+        return AudioCaptureSnapshot(baseSampleOffset: result.baseOffset, samples: copy)
+    }
+
+    func trim(throughAbsoluteOffset absoluteOffset: Int) {
+        // Preallocate the replacement buffer and zero the discarded buffer outside the render-thread lock.
+        let estimated = bufferedCount()
+        var replacement: [Float] = []
+        replacement.reserveCapacity(max(Self.initialCapacity, estimated))
+        let discarded: [Float]? = state.withLockUnchecked { storage in
+            let dropCount = min(storage.samples.count, max(0, absoluteOffset - storage.baseSampleOffset))
+            guard dropCount > 0 else {
+                return nil
+            }
+            let remainingCount = storage.samples.count - dropCount
+            if remainingCount > 0 {
+                replacement.append(contentsOf: storage.samples[dropCount...])
+            }
+            let oldBuffer = storage.samples
+            storage.samples = replacement
+            storage.baseSampleOffset += dropCount
+            return oldBuffer
+        }
+        if var oldBuffer = discarded {
+            SecureMemory.zero(&oldBuffer)
+        }
+    }
+
     func drain() -> [Float] {
-        samples.withLock { storage in
-            let copy = storage
-            SecureMemory.zero(&storage)
+        state.withLock { storage in
+            let copy = storage.samples
+            SecureMemory.zero(&storage.samples)
+            storage.baseSampleOffset = 0
             return copy
         }
     }
 
     func discard() {
-        samples.withLock { storage in
-            SecureMemory.zero(&storage)
+        state.withLock { storage in
+            SecureMemory.zero(&storage.samples)
+            storage.baseSampleOffset = 0
         }
     }
 }
@@ -530,6 +599,18 @@ public actor AVAudioCaptureService: AudioCapturing {
             accumulator: SampleAccumulator(),
             latestMeter: LatestMeterBuffer()
         )
+    }
+
+    public func bufferedSampleCount() async -> Int {
+        activeSession?.accumulator.bufferedCount() ?? 0
+    }
+
+    public func snapshotSamples() async -> AudioCaptureSnapshot {
+        activeSession?.accumulator.snapshot() ?? AudioCaptureSnapshot(baseSampleOffset: 0, samples: [])
+    }
+
+    public func trimCapturedSamples(throughAbsoluteOffset absoluteOffset: Int) async {
+        activeSession?.accumulator.trim(throughAbsoluteOffset: absoluteOffset)
     }
 
     public func stopCapture() async -> [Float] {

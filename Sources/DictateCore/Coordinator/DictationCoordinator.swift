@@ -53,6 +53,9 @@ public struct DictationTimingConfiguration: Sendable {
     public let noticeDuration: Duration
     /// Automatically wipes failed-transcription audio retained for retry after this duration.
     public let retryRetentionDuration: Duration
+    public let continuousPollInterval: Duration
+    public let continuousFlushRetryInterval: Duration
+    public let continuousConfiguration: ContinuousTranscriptionConfiguration
 
     public init(
         stopTailDuration: Duration = .milliseconds(250),
@@ -60,7 +63,10 @@ public struct DictationTimingConfiguration: Sendable {
         speechActivityThreshold: Float = 0.03,
         minimumAudioSamples: Int = 1_600,
         noticeDuration: Duration = .seconds(4),
-        retryRetentionDuration: Duration = .seconds(300)
+        retryRetentionDuration: Duration = .seconds(300),
+        continuousPollInterval: Duration = .milliseconds(1200),
+        continuousFlushRetryInterval: Duration = .seconds(1),
+        continuousConfiguration: ContinuousTranscriptionConfiguration = .default
     ) {
         self.stopTailDuration = stopTailDuration
         self.silencePollInterval = silencePollInterval
@@ -68,6 +74,9 @@ public struct DictationTimingConfiguration: Sendable {
         self.minimumAudioSamples = minimumAudioSamples
         self.noticeDuration = noticeDuration
         self.retryRetentionDuration = retryRetentionDuration
+        self.continuousPollInterval = continuousPollInterval
+        self.continuousFlushRetryInterval = continuousFlushRetryInterval
+        self.continuousConfiguration = continuousConfiguration
     }
 
     public static let `default` = DictationTimingConfiguration()
@@ -148,6 +157,14 @@ private struct TrackedPreload {
     let task: Task<Void, Never>
 }
 
+private struct ActiveContinuousState {
+    var session: ContinuousTranscriptionSession
+    var pinnedTargetApp: InsertionTargetApp?
+    var pendingInsertionText: String = ""
+    var didPasteAnyChunk: Bool = false
+    var lastTranscribedEndOffset: Int = 0
+}
+
 @MainActor
 @Observable
 public final class DictationCoordinator {
@@ -204,11 +221,16 @@ public final class DictationCoordinator {
     private var gestureEngine = ShortcutGestureEngine()
     private var audioMeterNormalizer = AudioMeterNormalizer()
     private var retainedSamplesForRetry: [Float]?
+    private var retainedContinuousStateForRetry: ActiveContinuousState?
+    private var continuousState: ActiveContinuousState?
     private var lastSpeechTimestamp: Duration = .zero
     private var captureStartTask: Task<Void, Never>?
     private var stopTask: Task<Void, Never>?
     private var cancelTask: Task<Void, Never>?
     private var silenceTask: Task<Void, Never>?
+    private var continuousTask: Task<Void, Never>?
+    private var pendingFlushTask: Task<Void, Never>?
+    private var activeIncrementalInsertTask: Task<Void, Never>?
     private var unloadTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var retryExpiryTask: Task<Void, Never>?
@@ -386,6 +408,7 @@ public final class DictationCoordinator {
         }
         let run = session.run
         clearRetainedRetrySamples()
+        continuousState = nil
         transientNotice = nil
         noticeTask?.cancel()
         noticeTask = nil
@@ -395,6 +418,7 @@ public final class DictationCoordinator {
         cancelTask = nil
         stopTask?.cancel()
         stopTask = nil
+        cancelContinuousTasks()
         captureStartTask?.cancel()
 
         captureStartTask = Task { [weak self] in
@@ -409,6 +433,7 @@ public final class DictationCoordinator {
         let run = session.run
         silenceTask?.cancel()
         silenceTask = nil
+        cancelContinuousTasks()
 
         // If audio capture has not finished starting yet, runStartSequence handles `.stopping`.
         guard captureStartTask == nil else {
@@ -430,6 +455,7 @@ public final class DictationCoordinator {
         audioBands = .zero
         isLoadingModelForTranscription = false
         isInsertingTranscript = false
+        continuousState = nil
         clearRetainedRetrySamples()
         cancelActiveSessionTasks()
         gestureEngine.noteSessionEndedExternally()
@@ -470,6 +496,7 @@ public final class DictationCoordinator {
         guard let samples = retainedSamplesForRetry else {
             return
         }
+        let retainedContinuous = retainedContinuousStateForRetry
         guard session.apply(.retry) else {
             return
         }
@@ -485,7 +512,15 @@ public final class DictationCoordinator {
                     self.stopTask = nil
                 }
             }
-            await self?.transcribeAndInsert(samples: samples, forRun: run)
+            if let retainedContinuous {
+                await self?.finalizeContinuousAndInsert(
+                    samples: samples,
+                    continuous: retainedContinuous,
+                    forRun: run
+                )
+            } else {
+                await self?.transcribeAndInsert(samples: samples, forRun: run)
+            }
         }
     }
 
@@ -966,6 +1001,15 @@ public final class DictationCoordinator {
             return
         }
 
+        let pinnedTargetApp = await dependencies.textInserter.currentTargetApp()
+        guard !Task.isCancelled, session.run == run else {
+            return
+        }
+        continuousState = ActiveContinuousState(
+            session: ContinuousTranscriptionSession(configuration: timing.continuousConfiguration),
+            pinnedTargetApp: pinnedTargetApp
+        )
+
         lastSpeechTimestamp = dependencies.clock.now()
         do {
             try await dependencies.audioCapture.startCapture(
@@ -976,11 +1020,13 @@ public final class DictationCoordinator {
                 }
             }
         } catch {
+            continuousState = nil
             failSession("Could not start microphone capture: \(error.localizedDescription)", forRun: run)
             return
         }
 
         guard !Task.isCancelled, session.run == run else {
+            continuousState = nil
             await dependencies.audioCapture.cancelCapture()
             return
         }
@@ -996,6 +1042,7 @@ public final class DictationCoordinator {
 
         session.apply(.captureReady)
         startSilenceWatchdog(forRun: run)
+        startContinuousTranscriptionLoop(forRun: run)
     }
 
     private func runStopSequence(forRun run: UInt64, waitStopTail: Bool) async {
@@ -1004,6 +1051,8 @@ public final class DictationCoordinator {
                 stopTask = nil
             }
         }
+
+        cancelContinuousTasks()
 
         if waitStopTail, timing.stopTailDuration > .zero {
             do {
@@ -1024,9 +1073,26 @@ public final class DictationCoordinator {
             return
         }
 
+        // Wait for any already-started mid-session paste so its clipboard restore completes first.
+        if let inFlightInsert = activeIncrementalInsertTask {
+            await inFlightInsert.value
+        }
+        guard !Task.isCancelled, session.run == run else {
+            SecureMemory.zero(&samples)
+            return
+        }
+
         await playCueIfEnabled(.stop)
         guard !Task.isCancelled, session.run == run else {
             SecureMemory.zero(&samples)
+            return
+        }
+
+        let activeContinuous = continuousState
+        continuousState = nil
+
+        if let activeContinuous, activeContinuous.session.didCommitAnyChunk {
+            await finalizeContinuousAndInsert(samples: samples, continuous: activeContinuous, forRun: run)
             return
         }
 
@@ -1040,6 +1106,394 @@ public final class DictationCoordinator {
         }
 
         await transcribeAndInsert(samples: samples, forRun: run)
+    }
+
+    private func startContinuousTranscriptionLoop(forRun run: UInt64) {
+        continuousTask?.cancel()
+        let pollInterval = timing.continuousPollInterval
+        guard pollInterval > .zero else {
+            return
+        }
+        continuousTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.session.run == run, self.session.phase == .listening else {
+                    return
+                }
+                do {
+                    try await self.dependencies.clock.sleep(for: pollInterval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self.session.run == run, self.session.phase == .listening else {
+                    return
+                }
+                await self.runContinuousTranscriptionStep(forRun: run)
+            }
+        }
+    }
+
+    private func runContinuousTranscriptionStep(forRun run: UInt64) async {
+        guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+            return
+        }
+
+        if let state = continuousState, !state.pendingInsertionText.isEmpty {
+            await flushPendingIncrementalInsertion(forRun: run)
+            guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+                return
+            }
+        }
+
+        let requiredBufferedSamples =
+            (continuousState?.lastTranscribedEndOffset ?? 0) > 0
+            ? timing.continuousConfiguration.ongoingMinimumSampleCount
+            : timing.continuousConfiguration.activationSampleCount
+
+        let bufferedCount = await dependencies.audioCapture.bufferedSampleCount()
+        guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+            return
+        }
+        guard bufferedCount >= requiredBufferedSamples else {
+            return
+        }
+
+        var snapshot = await dependencies.audioCapture.snapshotSamples()
+        let snapshotBaseOffset = snapshot.baseSampleOffset
+        let snapshotSampleCount = snapshot.samples.count
+        let snapshotEndOffset = snapshotBaseOffset + snapshotSampleCount
+
+        guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+            SecureMemory.zero(&snapshot.samples)
+            return
+        }
+
+        guard let existingState = continuousState else {
+            SecureMemory.zero(&snapshot.samples)
+            return
+        }
+
+        let newSamples = snapshotEndOffset - existingState.lastTranscribedEndOffset
+        guard snapshotSampleCount >= requiredBufferedSamples,
+            existingState.lastTranscribedEndOffset == 0
+                || newSamples >= timing.continuousConfiguration.minimumStepSampleCount
+        else {
+            SecureMemory.zero(&snapshot.samples)
+            return
+        }
+
+        guard SpeechAudioGate.containsSpeech(snapshot.samples) else {
+            continuousState?.lastTranscribedEndOffset = snapshotEndOffset
+            SecureMemory.zero(&snapshot.samples)
+            return
+        }
+
+        let model = activeModel
+        let languageHint = DictationLanguage.engineHint(for: model, selectedCode: settings.languageCode)
+        let contextPrompt = existingState.session.contextPrompt
+
+        do {
+            if await dependencies.speechEngine.status(for: model) != .loaded {
+                try await dependencies.speechEngine.loadModel(model)
+                guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+                    SecureMemory.zero(&snapshot.samples)
+                    return
+                }
+                await refreshModelStatuses()
+                guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+                    SecureMemory.zero(&snapshot.samples)
+                    return
+                }
+            }
+
+            let output = try await dependencies.speechEngine.transcribeDetailed(
+                samples: snapshot.samples,
+                model: model,
+                languageCode: languageHint,
+                vocabulary: settings.vocabulary,
+                contextPrompt: contextPrompt
+            )
+            SecureMemory.zero(&snapshot.samples)
+
+            guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+                return
+            }
+
+            continuousState?.lastTranscribedEndOffset = max(existingState.lastTranscribedEndOffset, snapshotEndOffset)
+
+            guard
+                let decision = continuousState?.session.processIncrementalPass(
+                    output: output,
+                    snapshotBaseOffset: snapshotBaseOffset,
+                    snapshotSampleCount: snapshotSampleCount,
+                    model: model,
+                    settings: settings
+                )
+            else {
+                return
+            }
+
+            // Enqueue the committed text synchronously before awaiting audio trim so stopping during the
+            // trim suspension never loses text that has already been committed and trimmed from audio.
+            if !decision.insertionText.isEmpty {
+                continuousState?.pendingInsertionText += decision.insertionText
+            }
+
+            await dependencies.audioCapture.trimCapturedSamples(
+                throughAbsoluteOffset: decision.trimThroughAbsoluteOffset
+            )
+            guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+                return
+            }
+
+            if let pending = continuousState?.pendingInsertionText, !pending.isEmpty {
+                await flushPendingIncrementalInsertion(forRun: run)
+                if let remaining = continuousState?.pendingInsertionText,
+                    !remaining.isEmpty,
+                    session.run == run,
+                    session.phase == .listening
+                {
+                    startPendingFlushLoop(forRun: run)
+                }
+            }
+        } catch is CancellationError {
+            SecureMemory.zero(&snapshot.samples)
+            return
+        } catch {
+            // Keep listening on a transient background pass error; the next pass or final stop retries cleanly.
+            SecureMemory.zero(&snapshot.samples)
+            return
+        }
+    }
+
+    private func startPendingFlushLoop(forRun run: UInt64) {
+        guard pendingFlushTask == nil else {
+            return
+        }
+        let interval = timing.continuousFlushRetryInterval
+        guard interval > .zero else {
+            return
+        }
+        pendingFlushTask = Task { [weak self] in
+            defer {
+                if let self, self.session.run == run {
+                    self.pendingFlushTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                do {
+                    try await self?.dependencies.clock.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled, self.session.run == run, self.session.phase == .listening else {
+                    return
+                }
+                guard let pending = self.continuousState?.pendingInsertionText, !pending.isEmpty else {
+                    return
+                }
+                await self.flushPendingIncrementalInsertion(forRun: run)
+                if self.continuousState?.pendingInsertionText.isEmpty ?? true {
+                    return
+                }
+            }
+        }
+    }
+
+    private func flushPendingIncrementalInsertion(forRun run: UInt64) async {
+        while let inFlight = activeIncrementalInsertTask {
+            await inFlight.value
+        }
+        guard !Task.isCancelled, session.run == run, session.phase == .listening,
+            let state = continuousState,
+            !state.pendingInsertionText.isEmpty
+        else {
+            return
+        }
+
+        // If dictation started while Dictate itself was frontmost (e.g. menu bar), pin lazily to the first target app.
+        let pinnedApp: InsertionTargetApp
+        if let existingPinned = state.pinnedTargetApp {
+            pinnedApp = existingPinned
+        } else if let resolved = await dependencies.textInserter.currentTargetApp() {
+            guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+                return
+            }
+            continuousState?.pinnedTargetApp = resolved
+            pinnedApp = resolved
+        } else {
+            return
+        }
+
+        guard let latestPending = continuousState?.pendingInsertionText, !latestPending.isEmpty else {
+            return
+        }
+        let textToFlush = latestPending
+        let insertTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.session.run == run, self.session.phase == .listening else {
+                return
+            }
+            let outcome = await self.dependencies.textInserter.insert(
+                text: textToFlush,
+                requiredTargetApp: pinnedApp,
+                allowClipboardFallback: false
+            )
+            guard self.session.run == run else {
+                return
+            }
+            if outcome == .pasted {
+                if var updated = self.continuousState {
+                    if updated.pendingInsertionText.hasPrefix(textToFlush) {
+                        updated.pendingInsertionText.removeFirst(textToFlush.count)
+                    } else {
+                        updated.pendingInsertionText = ""
+                    }
+                    updated.didPasteAnyChunk = true
+                    self.continuousState = updated
+                }
+                if self.continuousState?.pendingInsertionText.isEmpty ?? true {
+                    self.pendingFlushTask?.cancel()
+                    self.pendingFlushTask = nil
+                }
+            }
+        }
+        activeIncrementalInsertTask = insertTask
+        await insertTask.value
+        if activeIncrementalInsertTask == insertTask {
+            activeIncrementalInsertTask = nil
+        }
+    }
+
+    private func finalizeContinuousAndInsert(
+        samples: [Float],
+        continuous: ActiveContinuousState,
+        forRun run: UInt64
+    ) async {
+        var workingSamples = samples
+        var workingContinuous = continuous
+        let model = activeModel
+        let languageHint = DictationLanguage.engineHint(for: model, selectedCode: settings.languageCode)
+
+        defer {
+            if session.run == run {
+                isLoadingModelForTranscription = false
+                isInsertingTranscript = false
+            }
+        }
+
+        do {
+            let finalOutput: TranscriptionOutput
+            let remainingSampleCount: Int
+            if workingSamples.count >= timing.minimumAudioSamples,
+                SpeechAudioGate.containsSpeech(workingSamples)
+            {
+                let needsLoad = await dependencies.speechEngine.status(for: model) != .loaded
+                if needsLoad, !Task.isCancelled, session.run == run {
+                    isLoadingModelForTranscription = true
+                }
+                try await dependencies.speechEngine.loadModel(model)
+                guard !Task.isCancelled, session.run == run else {
+                    SecureMemory.zero(&workingSamples)
+                    return
+                }
+                isLoadingModelForTranscription = false
+                await refreshModelStatuses()
+                guard !Task.isCancelled, session.run == run else {
+                    SecureMemory.zero(&workingSamples)
+                    return
+                }
+
+                finalOutput = try await dependencies.speechEngine.transcribeDetailed(
+                    samples: workingSamples,
+                    model: model,
+                    languageCode: languageHint,
+                    vocabulary: settings.vocabulary,
+                    contextPrompt: workingContinuous.session.contextPrompt
+                )
+                remainingSampleCount = workingSamples.count
+                guard !Task.isCancelled, session.run == run else {
+                    SecureMemory.zero(&workingSamples)
+                    return
+                }
+            } else {
+                finalOutput = TranscriptionOutput(text: "")
+                remainingSampleCount = 0
+            }
+
+            let finalResult = workingContinuous.session.finalize(
+                output: finalOutput,
+                remainingSampleCount: remainingSampleCount,
+                model: model,
+                settings: settings
+            )
+
+            clearRetainedRetrySamples()
+            SecureMemory.zero(&workingSamples)
+
+            if !finalResult.fullTranscript.isEmpty {
+                recordTranscript(finalResult.fullTranscript)
+            }
+
+            let textToInsert = workingContinuous.pendingInsertionText + finalResult.insertionText
+            if !textToInsert.isEmpty {
+                // Begin dismissing the floating pill before pasting so the fade-out hands off into the inserted text.
+                isInsertingTranscript = true
+                await Task.yield()
+                guard !Task.isCancelled, session.run == run else {
+                    return
+                }
+
+                let requiredTarget = workingContinuous.didPasteAnyChunk ? workingContinuous.pinnedTargetApp : nil
+                let outcome = await dependencies.textInserter.insert(
+                    text: textToInsert,
+                    requiredTargetApp: requiredTarget,
+                    allowClipboardFallback: true
+                )
+                guard !Task.isCancelled, session.run == run else {
+                    return
+                }
+                isInsertingTranscript = false
+
+                switch outcome {
+                case .pasted, .skippedEmpty:
+                    break
+                case .copiedToClipboardFallback, .accessibilityUnavailable:
+                    showTransientNotice("Copied to clipboard. Grant Accessibility to auto-paste.")
+                case .blockedBySecureInput:
+                    showTransientNotice("Secure input is active. Paste skipped.")
+                case .targetAppNotFocused:
+                    if !textToInsert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        await dependencies.textInserter.copyToClipboard(text: textToInsert)
+                        if let appName = workingContinuous.pinnedTargetApp?.localizedName, !appName.isEmpty {
+                            showTransientNotice(
+                                "Left \(appName) during dictation. Copied remaining text to clipboard."
+                            )
+                        } else {
+                            showTransientNotice(
+                                "Switched apps during dictation. Copied remaining text to clipboard."
+                            )
+                        }
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, session.run == run else {
+                return
+            }
+            session.apply(.finish)
+            if !activatePendingDownloadedModelIfNeeded() {
+                scheduleIdleModelUnload()
+            }
+        } catch is CancellationError {
+            SecureMemory.zero(&workingSamples)
+            return
+        } catch {
+            guard !Task.isCancelled, session.run == run else {
+                SecureMemory.zero(&workingSamples)
+                return
+            }
+            retainSamplesForRetry(workingSamples, continuousState: workingContinuous)
+            failSession(error.localizedDescription, forRun: run)
+        }
     }
 
     private func transcribeAndInsert(samples: [Float], forRun run: UInt64) async {
@@ -1106,10 +1560,12 @@ public final class DictationCoordinator {
                 switch outcome {
                 case .pasted, .skippedEmpty:
                     break
-                case .copiedToClipboardFallback:
+                case .copiedToClipboardFallback, .accessibilityUnavailable:
                     showTransientNotice("Copied to clipboard. Grant Accessibility to auto-paste.")
                 case .blockedBySecureInput:
                     showTransientNotice("Secure input is active. Paste skipped.")
+                case .targetAppNotFocused:
+                    break
                 }
             }
 
@@ -1133,9 +1589,13 @@ public final class DictationCoordinator {
         }
     }
 
-    private func retainSamplesForRetry(_ samples: [Float]) {
+    private func retainSamplesForRetry(
+        _ samples: [Float],
+        continuousState retainedContinuous: ActiveContinuousState? = nil
+    ) {
         clearRetainedRetrySamples()
         retainedSamplesForRetry = samples
+        retainedContinuousStateForRetry = retainedContinuous
         let retention = timing.retryRetentionDuration
         guard retention > .zero else {
             return
@@ -1156,6 +1616,7 @@ public final class DictationCoordinator {
     private func clearRetainedRetrySamples() {
         retryExpiryTask?.cancel()
         retryExpiryTask = nil
+        retainedContinuousStateForRetry = nil
         if var existing = retainedSamplesForRetry {
             SecureMemory.zero(&existing)
             retainedSamplesForRetry = nil
@@ -1381,6 +1842,13 @@ public final class DictationCoordinator {
         }
     }
 
+    private func cancelContinuousTasks() {
+        continuousTask?.cancel()
+        continuousTask = nil
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+    }
+
     private func cancelActiveSessionTasks() {
         captureStartTask?.cancel()
         captureStartTask = nil
@@ -1388,6 +1856,9 @@ public final class DictationCoordinator {
         stopTask = nil
         silenceTask?.cancel()
         silenceTask = nil
+        cancelContinuousTasks()
+        activeIncrementalInsertTask?.cancel()
+        activeIncrementalInsertTask = nil
     }
 
     private func cancelTimersAndTasks() {

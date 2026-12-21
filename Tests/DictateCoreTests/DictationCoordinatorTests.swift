@@ -65,6 +65,8 @@ private final class InMemoryTranscriptStore: RecentTranscriptStoring, Sendable {
 
 private actor FakeAudioCapture: AudioCapturing {
     var samplesToReturn: [Float] = Array(repeating: 0.25, count: 4_000)
+    var baseSampleOffset = 0
+    var trimOffsets: [Int] = []
     var startCount = 0
     var stopCount = 0
     var cancelCount = 0
@@ -77,15 +79,40 @@ private actor FakeAudioCapture: AudioCapturing {
     func startCapture(deviceUID: String?, onMeter: @escaping @Sendable (AudioMeterSample) -> Void) async throws {
         _ = deviceUID
         startCount += 1
+        baseSampleOffset = 0
+        trimOffsets.removeAll()
         meterHandler = onMeter
     }
 
     func setSamples(_ samples: [Float]) {
         samplesToReturn = samples
+        baseSampleOffset = 0
+    }
+
+    func appendSamples(_ moreSamples: [Float]) {
+        samplesToReturn.append(contentsOf: moreSamples)
     }
 
     func emitLevel(_ level: Float) {
         meterHandler?(AudioMeterSample(uniformLevel: level))
+    }
+
+    func bufferedSampleCount() async -> Int {
+        samplesToReturn.count
+    }
+
+    func snapshotSamples() async -> AudioCaptureSnapshot {
+        AudioCaptureSnapshot(baseSampleOffset: baseSampleOffset, samples: samplesToReturn)
+    }
+
+    func trimCapturedSamples(throughAbsoluteOffset absoluteOffset: Int) async {
+        trimOffsets.append(absoluteOffset)
+        let dropCount = min(samplesToReturn.count, max(0, absoluteOffset - baseSampleOffset))
+        guard dropCount > 0 else {
+            return
+        }
+        samplesToReturn.removeFirst(dropCount)
+        baseSampleOffset += dropCount
     }
 
     func stopCapture() async -> [Float] {
@@ -115,6 +142,9 @@ private actor FakeSpeechEngine: SpeechTranscribing {
     var loadedModelIDs: Set<String> = []
     var unloadCount = 0
     var transcribeCount = 0
+    var detailedTranscribeCount = 0
+    var detailedOutputsQueue: [TranscriptionOutput] = []
+    var receivedContextPrompts: [String?] = []
     var lastLanguageHint: String?
     var lastVocabulary: [VocabularyEntry] = []
 
@@ -210,6 +240,33 @@ private actor FakeSpeechEngine: SpeechTranscribing {
         return transcriptToReturn
     }
 
+    func transcribeDetailed(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?,
+        vocabulary: [VocabularyEntry],
+        contextPrompt: String?
+    ) async throws -> TranscriptionOutput {
+        _ = samples
+        _ = model
+        detailedTranscribeCount += 1
+        lastLanguageHint = languageCode
+        lastVocabulary = vocabulary
+        receivedContextPrompts.append(contextPrompt)
+        if shouldFailNextTranscription {
+            shouldFailNextTranscription = false
+            throw SpeechEngineError.transcriptionFailed("Simulated engine failure")
+        }
+        if !detailedOutputsQueue.isEmpty {
+            return detailedOutputsQueue.removeFirst()
+        }
+        return TranscriptionOutput(text: transcriptToReturn)
+    }
+
+    func enqueueDetailedOutputs(_ outputs: [TranscriptionOutput]) {
+        detailedOutputsQueue.append(contentsOf: outputs)
+    }
+
     func setStatus(_ status: SpeechModelStatus, for modelID: String) {
         statuses[modelID] = status
     }
@@ -225,13 +282,38 @@ private actor FakeSpeechEngine: SpeechTranscribing {
 
 private actor FakeTextInserter: TextInserting {
     var outcome: TextInsertionOutcome = .pasted
+    var activeTargetApp: InsertionTargetApp? = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
     var insertedTexts: [String] = []
     var copiedTexts: [String] = []
     var pauseNextInsert = false
     var insertGate: CheckedContinuation<Void, Never>?
 
+    func currentTargetApp() async -> InsertionTargetApp? {
+        activeTargetApp
+    }
+
+    func setActiveTargetApp(_ app: InsertionTargetApp?) {
+        activeTargetApp = app
+    }
+
     func insert(text: String) async -> TextInsertionOutcome {
-        insertedTexts.append(text)
+        await insert(text: text, requiredTargetApp: nil, allowClipboardFallback: true)
+    }
+
+    func insert(
+        text: String,
+        requiredTargetApp: InsertionTargetApp?,
+        allowClipboardFallback: Bool
+    ) async -> TextInsertionOutcome {
+        if let requiredTargetApp, activeTargetApp?.processIdentifier != requiredTargetApp.processIdentifier {
+            return .targetAppNotFocused
+        }
+        if !allowClipboardFallback, outcome == .copiedToClipboardFallback {
+            return .accessibilityUnavailable
+        }
+        if outcome == .pasted || (allowClipboardFallback && outcome == .copiedToClipboardFallback) {
+            insertedTexts.append(text)
+        }
         if pauseNextInsert {
             pauseNextInsert = false
             await withCheckedContinuation { continuation in
@@ -1522,6 +1604,456 @@ struct DictationCoordinatorTests {
                 fixture.coordinator.settings.selectedModelID == ultra.id
                     && fixture.coordinator.modelStatuses[ultra.id] == .loaded
             }
+        )
+    }
+
+    @Test("Long dictation incrementally pastes confirmed sentences, trims audio, and stores one history entry")
+    func longDictationStreamsAndStoresSingleHistoryEntry() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        let pass1 = TranscriptionOutput(
+            text: "First sentence is done. Second sentence starts",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence is done. Second sentence starts",
+                    startTime: 0.0,
+                    endTime: 5.0,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "is", startTime: 1.1, endTime: 1.3),
+                        TimedTranscriptWord(text: "done.", startTime: 1.4, endTime: 2.0),
+                        TimedTranscriptWord(text: "Second", startTime: 2.6, endTime: 3.0),
+                        TimedTranscriptWord(text: "sentence", startTime: 3.1, endTime: 3.6),
+                        TimedTranscriptWord(text: "starts", startTime: 3.7, endTime: 4.2),
+                    ]
+                )
+            ]
+        )
+        let pass2 = TranscriptionOutput(
+            text: "First sentence is done. Second sentence starts here",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence is done. Second sentence starts here",
+                    startTime: 0.0,
+                    endTime: 6.0,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "is", startTime: 1.1, endTime: 1.3),
+                        TimedTranscriptWord(text: "done.", startTime: 1.4, endTime: 2.0),
+                        TimedTranscriptWord(text: "Second", startTime: 2.6, endTime: 3.0),
+                        TimedTranscriptWord(text: "sentence", startTime: 3.1, endTime: 3.6),
+                        TimedTranscriptWord(text: "starts", startTime: 3.7, endTime: 4.2),
+                        TimedTranscriptWord(text: "here", startTime: 4.3, endTime: 4.9),
+                    ]
+                )
+            ]
+        )
+        let finalPass = TranscriptionOutput(
+            text: "Second sentence starts here and finishes cleanly.",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "Second sentence starts here and finishes cleanly.",
+                    startTime: 0.3,
+                    endTime: 4.0,
+                    words: [
+                        TimedTranscriptWord(text: "Second", startTime: 0.3, endTime: 0.7),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.8, endTime: 1.3),
+                        TimedTranscriptWord(text: "starts", startTime: 1.4, endTime: 1.9),
+                        TimedTranscriptWord(text: "here", startTime: 2.0, endTime: 2.4),
+                        TimedTranscriptWord(text: "and", startTime: 2.5, endTime: 2.8),
+                        TimedTranscriptWord(text: "finishes", startTime: 2.9, endTime: 3.4),
+                        TimedTranscriptWord(text: "cleanly.", startTime: 3.5, endTime: 4.0),
+                    ]
+                )
+            ]
+        )
+        await fixture.speech.enqueueDetailedOutputs([pass1, pass2, finalPass])
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        // First poll at 3 s runs pass 1 (builds hypothesis, does not commit yet).
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+
+        // Add 3 s of new speech and advance to pass 2 -> confirms and pastes first sentence mid-session.
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is done."] })
+        #expect(await fixture.audio.trimOffsets == [36_800])
+
+        // Stop dictation -> finalizes only the tail and records one combined transcript in history.
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(
+            await fixture.inserter.insertedTexts == [
+                "First sentence is done.",
+                " Second sentence starts here and finishes cleanly. ",
+            ]
+        )
+        #expect(fixture.coordinator.recentTranscripts.count == 1)
+        #expect(
+            fixture.coordinator.recentTranscripts.first?.text
+                == "First sentence is done. Second sentence starts here and finishes cleanly."
+        )
+        #expect(await fixture.speech.receivedContextPrompts.last == "First sentence is done.")
+    }
+
+    @Test("Temporary app switch buffers incremental commits and flushes them when focus returns")
+    func temporaryAppSwitchBuffersAndFlushesOnReturn() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+
+        let pass = TranscriptionOutput(
+            text: "First sentence is ready. Second sentence begins",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence is ready. Second sentence begins",
+                    startTime: 0.0,
+                    endTime: 5.0,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "is", startTime: 1.1, endTime: 1.3),
+                        TimedTranscriptWord(text: "ready.", startTime: 1.4, endTime: 2.0),
+                        TimedTranscriptWord(text: "Second", startTime: 2.6, endTime: 3.0),
+                        TimedTranscriptWord(text: "sentence", startTime: 3.1, endTime: 3.6),
+                        TimedTranscriptWord(text: "begins", startTime: 3.7, endTime: 4.3),
+                    ]
+                )
+            ]
+        )
+        let finalPass = TranscriptionOutput(
+            text: "Second sentence begins and ends.",
+            segments: [
+                TimedTranscriptSegment(text: "Second sentence begins and ends.", startTime: 0.2, endTime: 3.0)
+            ]
+        )
+        await fixture.speech.enqueueDetailedOutputs([pass, pass, finalPass])
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
+
+        // User switches to Safari before the second pass commits.
+        await fixture.inserter.setActiveTargetApp(browserApp)
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 2 })
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+
+        // User returns to Notes; buffered sentence flushes within 1 s without waiting for stop.
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.advanceClock(by: .seconds(1))
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is ready."] })
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(
+            await fixture.inserter.insertedTexts == [
+                "First sentence is ready.",
+                " Second sentence begins and ends. ",
+            ]
+        )
+    }
+
+    @Test("Stopping in a different app after incremental pastes copies remaining text to clipboard with notice")
+    func stoppingInDifferentAppAfterIncrementalPasteCopiesRemainingToClipboard() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+
+        let pass = TranscriptionOutput(
+            text: "First sentence is pasted. Second sentence starts",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence is pasted. Second sentence starts",
+                    startTime: 0.0,
+                    endTime: 5.0,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "is", startTime: 1.1, endTime: 1.3),
+                        TimedTranscriptWord(text: "pasted.", startTime: 1.4, endTime: 2.0),
+                        TimedTranscriptWord(text: "Second", startTime: 2.6, endTime: 3.0),
+                        TimedTranscriptWord(text: "sentence", startTime: 3.1, endTime: 3.6),
+                        TimedTranscriptWord(text: "starts", startTime: 3.7, endTime: 4.2),
+                    ]
+                )
+            ]
+        )
+        let finalPass = TranscriptionOutput(
+            text: "Second sentence starts here.",
+            segments: [
+                TimedTranscriptSegment(text: "Second sentence starts here.", startTime: 0.2, endTime: 2.5)
+            ]
+        )
+        await fixture.speech.enqueueDetailedOutputs([pass, pass, finalPass])
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is pasted."] })
+
+        // Switch away to Safari and stop there -> remaining tail must not paste into Safari.
+        await fixture.inserter.setActiveTargetApp(browserApp)
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        #expect(await fixture.inserter.insertedTexts == ["First sentence is pasted."])
+        #expect(await fixture.inserter.copiedTexts == [" Second sentence starts here. "])
+        #expect(
+            fixture.coordinator.transientNotice == "Left Notes during dictation. Copied remaining text to clipboard."
+        )
+        #expect(
+            fixture.coordinator.recentTranscripts.first?.text
+                == "First sentence is pasted. Second sentence starts here."
+        )
+    }
+
+    @Test("Final tail failure during continuous dictation retains remaining audio and succeeds on retry")
+    func finalTailFailureRetriesAndPreservesCombinedHistory() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        let pass = TranscriptionOutput(
+            text: "First sentence already pasted. Tail starts",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence already pasted. Tail starts",
+                    startTime: 0.0,
+                    endTime: 5.0,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "already", startTime: 1.1, endTime: 1.5),
+                        TimedTranscriptWord(text: "pasted.", startTime: 1.6, endTime: 2.1),
+                        TimedTranscriptWord(text: "Tail", startTime: 2.7, endTime: 3.1),
+                        TimedTranscriptWord(text: "starts", startTime: 3.2, endTime: 3.7),
+                    ]
+                )
+            ]
+        )
+        let retryPass = TranscriptionOutput(
+            text: "Tail starts and recovers cleanly.",
+            segments: [
+                TimedTranscriptSegment(text: "Tail starts and recovers cleanly.", startTime: 0.2, endTime: 2.5)
+            ]
+        )
+        await fixture.speech.enqueueDetailedOutputs([pass, pass, retryPass])
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence already pasted."] })
+
+        await fixture.speech.setFailNext(true)
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(
+            await fixture.waitUntil {
+                if case .error = fixture.coordinator.session.phase {
+                    return true
+                }
+                return false
+            }
+        )
+        #expect(fixture.coordinator.canRetryLastFailure == true)
+
+        fixture.coordinator.retryLastFailedTranscription()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(
+            await fixture.inserter.insertedTexts == [
+                "First sentence already pasted.",
+                " Tail starts and recovers cleanly. ",
+            ]
+        )
+        #expect(
+            fixture.coordinator.recentTranscripts.first?.text
+                == "First sentence already pasted. Tail starts and recovers cleanly."
+        )
+    }
+
+    @Test("Cancel during continuous dictation discards pending buffered commits without further pastes")
+    func cancelDuringContinuousDictationDiscardsPendingBuffer() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        let pass = TranscriptionOutput(
+            text: "Buffered sentence waits. Next words start",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "Buffered sentence waits. Next words start",
+                    startTime: 0.0,
+                    endTime: 5.0,
+                    words: [
+                        TimedTranscriptWord(text: "Buffered", startTime: 0.0, endTime: 0.5),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.6, endTime: 1.1),
+                        TimedTranscriptWord(text: "waits.", startTime: 1.2, endTime: 1.8),
+                        TimedTranscriptWord(text: "Next", startTime: 2.4, endTime: 2.8),
+                        TimedTranscriptWord(text: "words", startTime: 2.9, endTime: 3.3),
+                        TimedTranscriptWord(text: "start", startTime: 3.4, endTime: 3.9),
+                    ]
+                )
+            ]
+        )
+        await fixture.speech.enqueueDetailedOutputs([pass, pass])
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
+
+        // Switch away so the commit buffers instead of pasting, then cancel with Escape.
+        await fixture.inserter.setActiveTargetApp(browserApp)
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.advanceClock(by: .seconds(3))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 2 })
+
+        fixture.coordinator.cancelDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.advanceClock(by: .seconds(2))
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+        #expect(await fixture.inserter.copiedTexts.isEmpty)
+        #expect(fixture.coordinator.recentTranscripts.isEmpty)
+    }
+
+    @Test("Subsequent sentences commit on the shorter ongoing buffer threshold without waiting to re-activate")
+    func subsequentSentencesCommitQuicklyAfterActivation() async {
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        // Start with 5.5 s of speech (above the 5.0 s initial activation threshold).
+        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 5 + 8_000))
+
+        let pass1 = TranscriptionOutput(
+            text: "First sentence is done. Second sentence finishes here. Third starts",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence is done. Second sentence finishes here. Third starts",
+                    startTime: 0.0,
+                    endTime: 5.5,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "is", startTime: 1.1, endTime: 1.3),
+                        TimedTranscriptWord(text: "done.", startTime: 1.4, endTime: 1.8),
+                        TimedTranscriptWord(text: "Second", startTime: 2.2, endTime: 2.6),
+                        TimedTranscriptWord(text: "sentence", startTime: 2.7, endTime: 3.1),
+                        TimedTranscriptWord(text: "finishes", startTime: 3.2, endTime: 3.6),
+                        TimedTranscriptWord(text: "here.", startTime: 3.7, endTime: 4.1),
+                        TimedTranscriptWord(text: "Third", startTime: 4.6, endTime: 4.9),
+                        TimedTranscriptWord(text: "starts", startTime: 5.0, endTime: 5.4),
+                    ]
+                )
+            ]
+        )
+        let pass2 = TranscriptionOutput(
+            text: "First sentence is done. Second sentence finishes",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence is done. Second sentence finishes",
+                    startTime: 0.0,
+                    endTime: 4.0,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "is", startTime: 1.1, endTime: 1.3),
+                        TimedTranscriptWord(text: "done.", startTime: 1.4, endTime: 1.8),
+                        TimedTranscriptWord(text: "Second", startTime: 2.2, endTime: 2.6),
+                        TimedTranscriptWord(text: "sentence", startTime: 2.7, endTime: 3.1),
+                        TimedTranscriptWord(text: "finishes", startTime: 3.2, endTime: 3.6),
+                    ]
+                )
+            ]
+        )
+        // After trimming at 2.0 s, only ~3.5 s remains (below 5.0 s initial threshold, above 3.0 s ongoing threshold).
+        // Because Pass 2 already carried forward the remaining hypothesis, Pass 3 confirms and commits sentence 2 directly.
+        let pass3 = TranscriptionOutput(
+            text: "Second sentence finishes here. Third starts now",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "Second sentence finishes here. Third starts now",
+                    startTime: 0.2,
+                    endTime: 3.8,
+                    words: [
+                        TimedTranscriptWord(text: "Second", startTime: 0.2, endTime: 0.6),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.7, endTime: 1.1),
+                        TimedTranscriptWord(text: "finishes", startTime: 1.2, endTime: 1.6),
+                        TimedTranscriptWord(text: "here.", startTime: 1.7, endTime: 2.1),
+                        TimedTranscriptWord(text: "Third", startTime: 2.6, endTime: 2.9),
+                        TimedTranscriptWord(text: "starts", startTime: 3.0, endTime: 3.3),
+                        TimedTranscriptWord(text: "now", startTime: 3.4, endTime: 3.7),
+                    ]
+                )
+            ]
+        )
+        let finalPass = TranscriptionOutput(
+            text: "Third starts now and continues cleanly.",
+            segments: [
+                TimedTranscriptSegment(text: "Third starts now and continues cleanly.", startTime: 0.2, endTime: 2.5)
+            ]
+        )
+        await fixture.speech.enqueueDetailedOutputs([pass2, pass1, pass3, finalPass])
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        await fixture.advanceClock(by: .milliseconds(1200))
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
+
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 2))
+        await fixture.advanceClock(by: .milliseconds(1200))
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is done."] })
+
+        // Remaining buffer after trim is below 5 s; appending 1.5 s reaches the 3 s ongoing threshold and commits sentence 2 immediately.
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 24_000))
+        await fixture.advanceClock(by: .milliseconds(1200))
+        #expect(
+            await fixture.waitUntil {
+                await fixture.inserter.insertedTexts == [
+                    "First sentence is done.",
+                    " Second sentence finishes here.",
+                ]
+            }
+        )
+
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(
+            fixture.coordinator.recentTranscripts.first?.text
+                == "First sentence is done. Second sentence finishes here. Third starts now and continues cleanly."
         )
     }
 }

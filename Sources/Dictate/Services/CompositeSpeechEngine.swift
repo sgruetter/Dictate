@@ -110,9 +110,7 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
         languageCode: String?,
         vocabulary: [VocabularyEntry]
     ) async throws -> String {
-        if activeLoad?.modelID == model.id {
-            try await loadModel(model)
-        }
+        try await joinPendingLoadIfNeeded(for: model)
         switch model.engine {
         case .parakeet:
             return try await fluidAudio.transcribe(
@@ -127,6 +125,38 @@ public actor CompositeSpeechEngine: SpeechTranscribing {
                 languageCode: languageCode,
                 vocabulary: vocabulary
             )
+        }
+    }
+
+    public func transcribeDetailed(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?,
+        vocabulary: [VocabularyEntry],
+        contextPrompt: String?
+    ) async throws -> TranscriptionOutput {
+        try await joinPendingLoadIfNeeded(for: model)
+        switch model.engine {
+        case .parakeet:
+            return try await fluidAudio.transcribeDetailed(
+                samples: samples,
+                model: model,
+                vocabulary: vocabulary
+            )
+        case .whisper:
+            return try await whisperKit.transcribeDetailed(
+                samples: samples,
+                model: model,
+                languageCode: languageCode,
+                vocabulary: vocabulary,
+                contextPrompt: contextPrompt
+            )
+        }
+    }
+
+    private func joinPendingLoadIfNeeded(for model: SpeechModelDescriptor) async throws {
+        if activeLoad?.modelID == model.id {
+            try await loadModel(model)
         }
     }
 

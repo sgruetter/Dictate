@@ -140,6 +140,15 @@ public actor FluidAudioEngine {
         model: SpeechModelDescriptor,
         vocabulary: [VocabularyEntry] = []
     ) async throws -> String {
+        let output = try await transcribeDetailed(samples: samples, model: model, vocabulary: vocabulary)
+        return output.text
+    }
+
+    public func transcribeDetailed(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        vocabulary: [VocabularyEntry] = []
+    ) async throws -> TranscriptionOutput {
         if loadedModelID != model.id || activeManager == nil {
             try await loadModel(model)
         }
@@ -162,7 +171,32 @@ public actor FluidAudioEngine {
             let layers = await manager.decoderLayerCount
             var decoderState = try TdtDecoderState(decoderLayers: layers)
             let result = try await manager.transcribe(preparedSamples, decoderState: &decoderState)
-            return result.text
+            let trimmedText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedText.isEmpty else {
+                return TranscriptionOutput(text: "", segments: [])
+            }
+            let words: [TimedTranscriptWord]
+            if let tokenTimings = result.tokenTimings, !tokenTimings.isEmpty {
+                words = buildWordTimings(from: tokenTimings).map {
+                    let wordStart = max(0, $0.startTime)
+                    return TimedTranscriptWord(
+                        text: $0.word,
+                        startTime: wordStart,
+                        endTime: max(wordStart, $0.endTime)
+                    )
+                }
+            } else {
+                words = []
+            }
+            let startTime = words.first?.startTime ?? 0
+            let endTime = max(startTime, words.last?.endTime ?? result.duration)
+            let segment = TimedTranscriptSegment(
+                text: trimmedText,
+                startTime: startTime,
+                endTime: endTime,
+                words: words
+            )
+            return TranscriptionOutput(text: trimmedText, segments: [segment])
         } catch {
             if Self.isCancellation(error) {
                 throw CancellationError()

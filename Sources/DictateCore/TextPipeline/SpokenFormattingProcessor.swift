@@ -241,19 +241,33 @@ public enum SpokenFormattingProcessor {
         return try? NSRegularExpression(pattern: pattern)
     }()
 
-    public static func apply(to text: String) -> String {
+    public static func apply(
+        to text: String,
+        previousCommittedText: String = "",
+        capitalizeLeadingText: Bool = true
+    ) -> String {
         guard !text.isEmpty else {
             return text
         }
 
+        let priorHighestNumber =
+            previousCommittedText.isEmpty ? 0 : highestExistingNumberPrefix(in: previousCommittedText)
         var updated = applySelfCorrections(to: text)
         guard !updated.isEmpty else {
             return ""
         }
-        updated = applyBasicCommands(to: updated, matching: [.newParagraph, .newLine])
+        updated = applyBasicCommands(
+            to: updated,
+            matching: [.newParagraph, .newLine],
+            priorHighestNumber: priorHighestNumber
+        )
         updated = applyInlineNumberedLists(to: updated)
         updated = applyExplicitNumberedItems(to: updated)
-        updated = applyBasicCommands(to: updated, matching: [.bulletPoint, .numberedNext])
+        updated = applyBasicCommands(
+            to: updated,
+            matching: [.bulletPoint, .numberedNext],
+            priorHighestNumber: priorHighestNumber
+        )
         updated = applySequentialOrdinals(to: updated)
         updated = applySpokenPunctuation(to: updated)
         updated = applyAllCaps(to: updated)
@@ -261,7 +275,7 @@ public enum SpokenFormattingProcessor {
         guard updated != text else {
             return text
         }
-        updated = normalizeSpacingAndCapitalization(updated)
+        updated = normalizeSpacingAndCapitalization(updated, capitalizeLeadingText: capitalizeLeadingText)
         return updated
     }
 
@@ -361,7 +375,11 @@ public enum SpokenFormattingProcessor {
         return text.startIndex
     }
 
-    private static func applyBasicCommands(to text: String, matching allowedKinds: Set<CommandKind>) -> String {
+    private static func applyBasicCommands(
+        to text: String,
+        matching allowedKinds: Set<CommandKind>,
+        priorHighestNumber: Int
+    ) -> String {
         guard let regex = commandRegex else {
             return text
         }
@@ -376,7 +394,7 @@ public enum SpokenFormattingProcessor {
         output.reserveCapacity(text.count)
         var cursor = text.startIndex
         var didReplace = false
-        var nextNumber = highestExistingNumberPrefix(in: text) + 1
+        var nextNumber = max(priorHighestNumber, highestExistingNumberPrefix(in: text)) + 1
 
         for match in matches {
             guard let fullRange = Range(match.range, in: text),
@@ -749,13 +767,16 @@ public enum SpokenFormattingProcessor {
         return output
     }
 
-    private static func normalizeSpacingAndCapitalization(_ text: String) -> String {
+    private static func normalizeSpacingAndCapitalization(
+        _ text: String,
+        capitalizeLeadingText: Bool
+    ) -> String {
         var result = text
         result = replaceRegex("[ \\t]{2,}", in: result, with: " ")
         result = replaceRegex("[ \\t]+([,.;:!?])", in: result, with: "$1")
         result = replaceRegex("([(\\[{])[ \\t]+", in: result, with: "$1")
         result = replaceRegex("[ \\t]+([)\\]}])", in: result, with: "$1")
-        result = capitalizeAfterSentenceOrListBoundary(result)
+        result = capitalizeAfterSentenceOrListBoundary(result, capitalizeLeadingText: capitalizeLeadingText)
         return result
     }
 
@@ -932,7 +953,10 @@ public enum SpokenFormattingProcessor {
         return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
     }
 
-    private static func capitalizeAfterSentenceOrListBoundary(_ text: String) -> String {
+    private static func capitalizeAfterSentenceOrListBoundary(
+        _ text: String,
+        capitalizeLeadingText: Bool
+    ) -> String {
         guard
             let regex = try? NSRegularExpression(
                 pattern: "(?:(^|\\n)(?:- |\\d+\\. )?|([.!?][ \\t]+))([\\p{Ll}])"
@@ -948,6 +972,9 @@ public enum SpokenFormattingProcessor {
         var output = text
         for match in matches.reversed() {
             guard let letterRange = Range(match.range(at: 3), in: output) else {
+                continue
+            }
+            if !capitalizeLeadingText, letterRange.lowerBound == output.startIndex {
                 continue
             }
             output.replaceSubrange(letterRange, with: output[letterRange].uppercased())

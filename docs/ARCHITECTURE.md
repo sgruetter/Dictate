@@ -26,13 +26,14 @@
    - Explicit phases: `idle`, `starting`, `listening`, `stopping`, and `error(String)`.
    - Every start and teardown increments a monotonic `run` token so late async callbacks from an older session cannot mutate or paste into a newer run.
    - Stopping a live capture waits a 250 ms stop-tail before closing the audio stream so the final syllable reaches the recognizer, and passes the captured PCM through `SpeechAudioGate` to skip silent, steady-hum, or brief key-click captures before transcription.
+   - During long sessions (5 seconds or more of uncommitted audio, then continuing once 3 seconds remain), `ContinuousTranscriptionSession` runs periodic background transcription passes using `LocalAgreement-2` stabilization, committing and trimming completed sentences once subsequent speech confirms the boundary (with a 24-second clause-level fallback that omits forced terminal punctuation so thinking pauses and long sentences stay unbroken).
    - Configurable silence auto-stop (off, 30 s, 60 s, or 120 s) prevents runaway recordings in toggle mode.
    - Configurable idle model unload timer (0, 5, 15, or 60 minutes, or never) releases CoreML memory after inactivity.
    - Failed transcriptions retain the captured 16 kHz PCM samples in memory for one-click retry and zero them with `memset_s` on retry, dismissal, shutdown, or after 5 minutes.
    - Triggering dictation before any local model is downloaded selects the recommended model (`Whisper Large v3 Turbo`), downloads and preloads it automatically, requests any missing Microphone or Accessibility permissions on demand (never at launch), and posts native macOS `UserNotifications` banners when download starts and when dictation is ready.
 
 3. **Audio Capture (`AVAudioCaptureService`)**:
-   - Captures microphone input through an input-only CoreAudio `AUHAL` unit (output bus disabled so macOS never builds an output-coupled aggregate device such as AirPlay + USB mic), optionally binds a user-selected CoreAudio input device UID, and converts audio via a mastering-quality `AVAudioConverter` to 16 kHz mono `Float32` PCM samples.
+   - Captures microphone input through an input-only CoreAudio `AUHAL` unit (output bus disabled so macOS never builds an output-coupled aggregate device such as AirPlay + USB mic), optionally binds a user-selected CoreAudio input device UID, and converts audio via a mastering-quality `AVAudioConverter` to 16 kHz mono `Float32` PCM samples. Supports non-destructive snapshots and prefix trimming (zeroing discarded PCM with `SecureMemory.zero`) so long continuous sessions keep memory bounded.
    - Runs a zero-allocation 256-point FFT (`VoiceSpectrumAnalyzer`) on the render stream to emit peak-held 7-band speech spectrum samples and broadband RMS levels; `DictationCoordinator` normalizes the 7 bands via `AudioMeterNormalizer` for the pill HUD and uses broadband RMS for silence auto-stop.
 
 4. **Local Speech Engines (`CompositeSpeechEngine`)**:
@@ -51,6 +52,7 @@
    - Posts synthetic `Cmd+V` key-down and key-up events through `CGEvent` (`.cghidEventTap`).
    - Restores the previous clipboard contents after 150 ms if `changeCount` has not been altered by the user in the meantime.
    - If Accessibility permission is absent, leaves the transcript on the clipboard and signals a fallback status instead of dropping the text.
+   - Serializes clipboard writes and pins mid-session incremental pastes to the frontmost app active when dictation started; if the user temporarily switches windows, committed chunks buffer until focus returns, and if dictation stops in a different app after earlier chunks were pasted, remaining text is copied to the clipboard with a transient notice while the full dictation is recorded as one combined entry in `recentTranscripts`.
    - Retains configurable recent transcripts in memory (default `10`, selectable from `Off` up to `1,000`) for one-click copy (with full-text hover tooltips) and clearing from the menu bar, hiding the `Transcripts` menu when set to `Off`, with an opt-in setting (off by default) to persist them locally in `recent-transcripts.json` with `0600` file permissions and delete the file immediately when disabled, turned off, or cleared.
 
 7. **UI Surface (`MenuBarExtra` + `RecordingHUDController` + `SettingsWindowController` + `SettingsView`)**:

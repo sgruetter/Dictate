@@ -4,6 +4,14 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Continuous transcription for long dictations**: Dictate now transcribes and inserts completed sentences in the background while you keep speaking, keeping your work visible and saved in the target app and cutting the wait time when you stop.
+- **Pause-aware sentence continuity**: Thinking pauses mid-sentence stay connected as one continuous sentence instead of inserting premature full stops, and long uninterrupted sentences flush cleanly without artificial breaks.
+- **Focus-safe incremental pasting**: During a long dictation, Dictate pins incremental inserts to the app where you started—buffering text if you briefly switch windows to check a reference and pasting it automatically when you return, or copying any remaining text to the clipboard if you finish in another app.
+
 ## [0.6.0] - 2026-12-20
 
 ### Changed

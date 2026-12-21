@@ -68,6 +68,7 @@ private final class TapCallbackBox: Sendable {
     let handle: EventTapHandle
     let hidMonitor: KeyboardHIDMonitor
     let clock: SystemDictationClock
+    let selfProcessID: Int64
     let onTapLost: @Sendable () -> Void
 
     init(
@@ -75,12 +76,14 @@ private final class TapCallbackBox: Sendable {
         handle: EventTapHandle,
         hidMonitor: KeyboardHIDMonitor,
         clock: SystemDictationClock,
+        selfProcessID: Int64 = Int64(ProcessInfo.processInfo.processIdentifier),
         onTapLost: @escaping @Sendable () -> Void
     ) {
         self.state = state
         self.handle = handle
         self.hidMonitor = hidMonitor
         self.clock = clock
+        self.selfProcessID = selfProcessID
         self.onTapLost = onTapLost
     }
 
@@ -98,6 +101,13 @@ private final class TapCallbackBox: Sendable {
 
         if type == .tapDisabledByUserInput {
             resetPressedState()
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Ignore Dictate's own synthetic paste events so mid-session pastes never cancel a held shortcut.
+        if event.getIntegerValueField(.eventSourceUserData) == PasteboardTextInserter.syntheticEventUserData
+            || event.getIntegerValueField(.eventSourceUnixProcessID) == selfProcessID
+        {
             return Unmanaged.passUnretained(event)
         }
 

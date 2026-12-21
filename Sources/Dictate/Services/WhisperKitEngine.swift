@@ -144,6 +144,42 @@ public actor WhisperKitEngine {
         languageCode: String?,
         vocabulary: [VocabularyEntry] = []
     ) async throws -> String {
+        let output = try await performTranscribe(
+            samples: samples,
+            model: model,
+            languageCode: languageCode,
+            vocabulary: vocabulary,
+            contextPrompt: nil,
+            includeTimestamps: false
+        )
+        return output.text
+    }
+
+    public func transcribeDetailed(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?,
+        vocabulary: [VocabularyEntry] = [],
+        contextPrompt: String? = nil
+    ) async throws -> TranscriptionOutput {
+        try await performTranscribe(
+            samples: samples,
+            model: model,
+            languageCode: languageCode,
+            vocabulary: vocabulary,
+            contextPrompt: contextPrompt,
+            includeTimestamps: true
+        )
+    }
+
+    private func performTranscribe(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?,
+        vocabulary: [VocabularyEntry],
+        contextPrompt: String?,
+        includeTimestamps: Bool
+    ) async throws -> TranscriptionOutput {
         if loadedModelID != model.id || whisperKit == nil {
             try await loadModel(model)
         }
@@ -151,21 +187,39 @@ public actor WhisperKitEngine {
             throw SpeechEngineError.loadFailed("WhisperKit is not initialized.")
         }
 
-        let promptTokens = Self.encodeVocabularyPrompt(vocabulary, using: pipe.tokenizer)
+        let promptTokens = Self.encodePrompt(
+            vocabulary: vocabulary,
+            contextPrompt: contextPrompt,
+            using: pipe.tokenizer
+        )
         let options = DecodingOptions(
             verbose: false,
             task: .transcribe,
             language: languageCode,
             detectLanguage: languageCode == nil,
             skipSpecialTokens: true,
-            withoutTimestamps: true,
+            withoutTimestamps: !includeTimestamps,
+            wordTimestamps: false,
             promptTokens: promptTokens,
             suppressBlank: true
         )
 
         do {
             let results = try await pipe.transcribe(audioArray: samples, decodeOptions: options)
-            return results.map(\.text).joined(separator: " ")
+            let combinedText = results.map(\.text).joined(separator: " ")
+            guard includeTimestamps else {
+                return TranscriptionOutput(text: combinedText)
+            }
+            let segments: [TimedTranscriptSegment] = results.flatMap(\.segments).compactMap { segment in
+                let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    return nil
+                }
+                let start = max(0, Double(segment.start))
+                let end = max(start, Double(segment.end))
+                return TimedTranscriptSegment(text: trimmed, startTime: start, endTime: end)
+            }
+            return TranscriptionOutput(text: combinedText, segments: segments)
         } catch {
             if Self.isCancellation(error) {
                 throw CancellationError()
@@ -174,30 +228,54 @@ public actor WhisperKitEngine {
         }
     }
 
-    private static func encodeVocabularyPrompt(
-        _ entries: [VocabularyEntry],
+    private static func encodePrompt(
+        vocabulary: [VocabularyEntry],
+        contextPrompt: String?,
         using tokenizer: (any WhisperTokenizer)?
     ) -> [Int]? {
         guard let tokenizer else {
             return nil
         }
+
+        let trimmedContext = contextPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let vocabularyBudget = trimmedContext.isEmpty ? maxPromptTokenCount : (maxPromptTokenCount / 2)
+        let vocabTokens = encodeVocabularyTokens(vocabulary, budget: vocabularyBudget, using: tokenizer)
+
+        guard !trimmedContext.isEmpty else {
+            return vocabTokens.isEmpty ? nil : vocabTokens
+        }
+
+        let remainingBudget = max(1, maxPromptTokenCount - vocabTokens.count)
+        let encodedContext = tokenizer.encode(text: " " + trimmedContext).filter {
+            $0 < tokenizer.specialTokens.specialTokenBegin
+        }
+        let contextTail = Array(encodedContext.suffix(remainingBudget))
+        let combined = vocabTokens + contextTail
+        return combined.isEmpty ? nil : combined
+    }
+
+    private static func encodeVocabularyTokens(
+        _ entries: [VocabularyEntry],
+        budget: Int,
+        using tokenizer: any WhisperTokenizer
+    ) -> [Int] {
         let terms = DictationSettings.recognitionTerms(from: entries)
-        guard !terms.isEmpty else {
-            return nil
+        guard !terms.isEmpty, budget > 0 else {
+            return []
         }
         let periodTokens = tokenizer.encode(text: ".").filter {
             $0 < tokenizer.specialTokens.specialTokenBegin
         }
-        let bodyBudget = max(1, maxPromptTokenCount - periodTokens.count)
+        let bodyBudget = max(1, budget - periodTokens.count)
         let joined = terms.joined(separator: ", ")
         let bodyTokens = tokenizer.encode(text: " " + joined).filter {
             $0 < tokenizer.specialTokens.specialTokenBegin
         }
         guard !bodyTokens.isEmpty else {
-            return nil
+            return []
         }
         var result = Array(bodyTokens.prefix(bodyBudget))
-        // End the conditioning prompt with a period so Whisper does not mimic an unpunctuated fragment list.
+        // End the vocabulary list with a period so Whisper does not mimic an unpunctuated fragment list.
         let endsWithTerminal = joined.last.map { ".!?".contains($0) } == true
         if !periodTokens.isEmpty, !endsWithTerminal || bodyTokens.count > bodyBudget {
             result.append(contentsOf: periodTokens)

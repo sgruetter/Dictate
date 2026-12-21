@@ -23,6 +23,47 @@ public enum SpeechEngineError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public struct TimedTranscriptWord: Equatable, Sendable {
+    public let text: String
+    public let startTime: Double
+    public let endTime: Double
+
+    public init(text: String, startTime: Double, endTime: Double) {
+        self.text = text
+        self.startTime = startTime
+        self.endTime = endTime
+    }
+}
+
+public struct TimedTranscriptSegment: Equatable, Sendable {
+    public let text: String
+    public let startTime: Double
+    public let endTime: Double
+    public let words: [TimedTranscriptWord]
+
+    public init(
+        text: String,
+        startTime: Double,
+        endTime: Double,
+        words: [TimedTranscriptWord] = []
+    ) {
+        self.text = text
+        self.startTime = startTime
+        self.endTime = endTime
+        self.words = words
+    }
+}
+
+public struct TranscriptionOutput: Equatable, Sendable {
+    public let text: String
+    public let segments: [TimedTranscriptSegment]
+
+    public init(text: String, segments: [TimedTranscriptSegment] = []) {
+        self.text = text
+        self.segments = segments
+    }
+}
+
 public protocol SpeechTranscribing: Sendable {
     func status(for model: SpeechModelDescriptor) async -> SpeechModelStatus
     func downloadModel(
@@ -38,4 +79,30 @@ public protocol SpeechTranscribing: Sendable {
         languageCode: String?,
         vocabulary: [VocabularyEntry]
     ) async throws -> String
+    func transcribeDetailed(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?,
+        vocabulary: [VocabularyEntry],
+        contextPrompt: String?
+    ) async throws -> TranscriptionOutput
+}
+
+extension SpeechTranscribing {
+    public func transcribeDetailed(
+        samples: [Float],
+        model: SpeechModelDescriptor,
+        languageCode: String?,
+        vocabulary: [VocabularyEntry],
+        contextPrompt: String?
+    ) async throws -> TranscriptionOutput {
+        _ = contextPrompt
+        let text = try await transcribe(
+            samples: samples,
+            model: model,
+            languageCode: languageCode,
+            vocabulary: vocabulary
+        )
+        return TranscriptionOutput(text: text)
+    }
 }
