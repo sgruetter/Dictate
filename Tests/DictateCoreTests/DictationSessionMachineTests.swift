@@ -57,14 +57,22 @@ struct DictationSessionMachineTests {
         #expect(restarted.activeSessionID == restarted.run)
     }
 
-    @Test("Rejects duplicate start while already listening or stopping")
-    func rejectsDuplicateStart() {
+    @Test("Rejects duplicate start while starting or listening, and allows starting a new run while stopping")
+    func startDuringActiveAndStoppingPhases() {
         var state = DictationSessionState.initial
         state.apply(.start)
+        #expect(state.apply(.start) == false)
+
         state.apply(.captureReady)
         #expect(state.apply(.start) == false)
 
         state.apply(.stop)
-        #expect(state.apply(.start) == false)
+        let stoppingRun = state.run
+        #expect(state.phase == .stopping)
+        #expect(state.phase.canStart == true)
+        #expect(state.apply(.start) == true)
+        #expect(state.phase == .starting)
+        #expect(state.run > stoppingRun)
+        #expect(state.activeSessionID == state.run)
     }
 }

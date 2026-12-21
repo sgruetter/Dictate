@@ -55,6 +55,10 @@ public struct DictationTimingConfiguration: Sendable {
     public let retryRetentionDuration: Duration
     public let continuousPollInterval: Duration
     public let continuousFlushRetryInterval: Duration
+    public let deferredInsertionTimeout: Duration
+    public let deferredInsertionPollInterval: Duration
+    public let focusActivationPasteDelay: Duration
+    public let menuPasteDelay: Duration
     public let continuousConfiguration: ContinuousTranscriptionConfiguration
 
     public init(
@@ -66,6 +70,10 @@ public struct DictationTimingConfiguration: Sendable {
         retryRetentionDuration: Duration = .seconds(300),
         continuousPollInterval: Duration = .milliseconds(1200),
         continuousFlushRetryInterval: Duration = .seconds(1),
+        deferredInsertionTimeout: Duration = .seconds(60),
+        deferredInsertionPollInterval: Duration = .milliseconds(500),
+        focusActivationPasteDelay: Duration = .milliseconds(80),
+        menuPasteDelay: Duration = .milliseconds(120),
         continuousConfiguration: ContinuousTranscriptionConfiguration = .default
     ) {
         self.stopTailDuration = stopTailDuration
@@ -76,6 +84,10 @@ public struct DictationTimingConfiguration: Sendable {
         self.retryRetentionDuration = retryRetentionDuration
         self.continuousPollInterval = continuousPollInterval
         self.continuousFlushRetryInterval = continuousFlushRetryInterval
+        self.deferredInsertionTimeout = deferredInsertionTimeout
+        self.deferredInsertionPollInterval = deferredInsertionPollInterval
+        self.focusActivationPasteDelay = focusActivationPasteDelay
+        self.menuPasteDelay = menuPasteDelay
         self.continuousConfiguration = continuousConfiguration
     }
 
@@ -165,6 +177,51 @@ private struct ActiveContinuousState {
     var lastTranscribedEndOffset: Int = 0
 }
 
+private struct DeferredTailPaste {
+    let id: UUID
+    var text: String
+    let targetApp: InsertionTargetApp
+}
+
+private struct PendingStopDrain {
+    let run: UInt64
+    let continuous: ActiveContinuousState?
+    let model: SpeechModelDescriptor
+    let settings: DictationSettings
+}
+
+@MainActor
+private final class FinalizationJob {
+    let run: UInt64
+    var samples: [Float]
+    let continuous: ActiveContinuousState?
+    let pinnedTargetApp: InsertionTargetApp?
+    let model: SpeechModelDescriptor
+    let settings: DictationSettings
+
+    init(
+        run: UInt64,
+        samples: [Float],
+        continuous: ActiveContinuousState?,
+        pinnedTargetApp: InsertionTargetApp?,
+        model: SpeechModelDescriptor,
+        settings: DictationSettings
+    ) {
+        self.run = run
+        self.samples = samples
+        self.continuous = continuous
+        self.pinnedTargetApp = pinnedTargetApp
+        self.model = model
+        self.settings = settings
+    }
+
+    deinit {
+        if !samples.isEmpty {
+            SecureMemory.zero(&samples)
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class DictationCoordinator {
@@ -223,6 +280,9 @@ public final class DictationCoordinator {
     private var retainedSamplesForRetry: [Float]?
     private var retainedContinuousStateForRetry: ActiveContinuousState?
     private var continuousState: ActiveContinuousState?
+    private var deferredTailPaste: DeferredTailPaste?
+    private var isAttemptingDeferredPaste = false
+    private var pendingStopDrain: PendingStopDrain?
     private var lastSpeechTimestamp: Duration = .zero
     private var captureStartTask: Task<Void, Never>?
     private var stopTask: Task<Void, Never>?
@@ -230,7 +290,14 @@ public final class DictationCoordinator {
     private var silenceTask: Task<Void, Never>?
     private var continuousTask: Task<Void, Never>?
     private var pendingFlushTask: Task<Void, Never>?
+    private var deferredPasteTask: Task<Void, Never>?
+    private var focusActivationFlushTask: Task<Void, Never>?
+    private var menuPasteTask: Task<Void, Never>?
     private var activeIncrementalInsertTask: Task<Void, Never>?
+    private var activeStopDrain: (run: UInt64, task: Task<Void, Never>)?
+    private var backgroundFinalizationTail: Task<Void, Never>?
+    private var foregroundFinalizationTask: (run: UInt64, task: Task<Void, Never>)?
+    private var allFinalizationTasks: [UUID: Task<Void, Never>] = [:]
     private var unloadTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var retryExpiryTask: Task<Void, Never>?
@@ -311,6 +378,10 @@ public final class DictationCoordinator {
         // Advance session.run so any in-flight stop-tail or transcription aborts immediately.
         session.apply(.cancel)
         clearRetainedRetrySamples()
+        pendingStopDrain = nil
+        activeStopDrain?.task.cancel()
+        activeStopDrain = nil
+        cancelAllFinalizationTasks()
         cancelTimersAndTasks()
         let activeDownloads = Array(downloadTasks.values)
         downloadTasks.removeAll()
@@ -403,10 +474,17 @@ public final class DictationCoordinator {
     }
 
     public func startDictation() {
+        let handoffDrain = pendingStopDrain
+        let priorCaptureStart = captureStartTask
         guard session.apply(.start) else {
             return
         }
         let run = session.run
+        pendingStopDrain = nil
+        // Promote any in-flight transcription from a prior stopped session to finish in the background.
+        foregroundFinalizationTask = nil
+        isLoadingModelForTranscription = false
+        isInsertingTranscript = false
         clearRetainedRetrySamples()
         continuousState = nil
         transientNotice = nil
@@ -419,10 +497,15 @@ public final class DictationCoordinator {
         stopTask?.cancel()
         stopTask = nil
         cancelContinuousTasks()
-        captureStartTask?.cancel()
+        priorCaptureStart?.cancel()
+
+        // Start draining the handed-off stop-tail independently so cancelling the new session cannot drop prior audio.
+        if let drain = handoffDrain {
+            startSerializedStopDrain(for: drain)
+        }
 
         captureStartTask = Task { [weak self] in
-            await self?.runStartSequence(forRun: run)
+            await self?.runStartSequence(forRun: run, priorCaptureStart: priorCaptureStart)
         }
     }
 
@@ -440,6 +523,15 @@ public final class DictationCoordinator {
             return
         }
 
+        let capturedContinuous = continuousState
+        continuousState = nil
+        pendingStopDrain = PendingStopDrain(
+            run: run,
+            continuous: capturedContinuous,
+            model: activeModel,
+            settings: settings
+        )
+
         stopTask?.cancel()
         stopTask = Task { [weak self] in
             await self?.runStopSequence(forRun: run, waitStopTail: true)
@@ -447,6 +539,7 @@ public final class DictationCoordinator {
     }
 
     public func cancelDictation() {
+        let cancelledRun = session.run
         guard session.apply(.cancel) else {
             return
         }
@@ -456,6 +549,17 @@ public final class DictationCoordinator {
         isLoadingModelForTranscription = false
         isInsertingTranscript = false
         continuousState = nil
+        if pendingStopDrain?.run == cancelledRun {
+            pendingStopDrain = nil
+        }
+        if let drain = activeStopDrain, drain.run == cancelledRun {
+            drain.task.cancel()
+            activeStopDrain = nil
+        }
+        if let foreground = foregroundFinalizationTask, foreground.run == cancelledRun {
+            foreground.task.cancel()
+            foregroundFinalizationTask = nil
+        }
         clearRetainedRetrySamples()
         cancelActiveSessionTasks()
         gestureEngine.noteSessionEndedExternally()
@@ -493,33 +597,73 @@ public final class DictationCoordinator {
     }
 
     public func retryLastFailedTranscription() {
-        guard let samples = retainedSamplesForRetry else {
+        guard var samples = retainedSamplesForRetry else {
             return
         }
         let retainedContinuous = retainedContinuousStateForRetry
         guard session.apply(.retry) else {
             return
         }
+        // Detach retained storage before handing off so the buffer stays uniquely owned for in-place zeroing.
+        retainedSamplesForRetry = nil
+        retainedContinuousStateForRetry = nil
         let run = session.run
         retryExpiryTask?.cancel()
         retryExpiryTask = nil
         unloadTask?.cancel()
         unloadTask = nil
         stopTask?.cancel()
-        stopTask = Task { [weak self] in
-            defer {
-                if let self, self.session.run == run {
-                    self.stopTask = nil
+        stopTask = nil
+        var handedOff: [Float] = []
+        swap(&handedOff, &samples)
+        enqueueFinalizationJob(
+            FinalizationJob(
+                run: run,
+                samples: handedOff,
+                continuous: retainedContinuous,
+                pinnedTargetApp: retainedContinuous?.pinnedTargetApp,
+                model: activeModel,
+                settings: settings
+            )
+        )
+    }
+
+    /// Notifies the coordinator when macOS activates a different app so buffered or deferred pastes
+    /// flush promptly on return to the original target application.
+    public func handleTargetAppActivated(_ app: InsertionTargetApp) {
+        let matchesListeningPending =
+            session.phase == .listening
+            && !(continuousState?.pendingInsertionText.isEmpty ?? true)
+            && continuousState?.pinnedTargetApp?.processIdentifier == app.processIdentifier
+        let matchesDeferred = deferredTailPaste?.targetApp.processIdentifier == app.processIdentifier
+
+        guard matchesListeningPending || matchesDeferred else {
+            return
+        }
+
+        focusActivationFlushTask?.cancel()
+        let activeRun = session.run
+        let settleDelay = timing.focusActivationPasteDelay
+        focusActivationFlushTask = Task { [weak self] in
+            if settleDelay > .zero {
+                do {
+                    try await self?.dependencies.clock.sleep(for: settleDelay)
+                } catch {
+                    return
                 }
             }
-            if let retainedContinuous {
-                await self?.finalizeContinuousAndInsert(
-                    samples: samples,
-                    continuous: retainedContinuous,
-                    forRun: run
-                )
-            } else {
-                await self?.transcribeAndInsert(samples: samples, forRun: run)
+            guard let self, !Task.isCancelled else {
+                return
+            }
+            // Flush any older deferred tail before newer incremental chunks for the same app.
+            if self.deferredTailPaste?.targetApp.processIdentifier == app.processIdentifier {
+                await self.attemptDeferredTailPasteNow()
+            }
+            guard !Task.isCancelled else {
+                return
+            }
+            if self.session.phase == .listening, self.session.run == activeRun {
+                await self.flushPendingIncrementalInsertion(forRun: activeRun)
             }
         }
     }
@@ -539,6 +683,58 @@ public final class DictationCoordinator {
             await self?.dependencies.textInserter.copyToClipboard(text: transcript.text)
             self?.showTransientNotice("Copied transcript.")
         }
+    }
+
+    public func pasteTranscript(_ transcript: RecentTranscript) {
+        guard !transcript.text.isEmpty else {
+            return
+        }
+        menuPasteTask?.cancel()
+        let textToInsert = DictationTextPipeline.insertionText(transcript.text, settings: settings)
+        let delay = timing.menuPasteDelay
+        let task = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                if self.menuPasteTask != nil, Task.isCancelled == false {
+                    self.menuPasteTask = nil
+                }
+            }
+            // Wait briefly for the menu bar submenu to finish dismissing so the previously focused app receives Cmd+V.
+            if delay > .zero {
+                do {
+                    try await self.dependencies.clock.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else {
+                return
+            }
+            if let currentApp = await self.dependencies.textInserter.currentTargetApp(),
+                self.deferredTailPaste?.targetApp.processIdentifier == currentApp.processIdentifier
+            {
+                self.clearDeferredTailPaste()
+            }
+            guard !Task.isCancelled else {
+                return
+            }
+            let outcome = await self.dependencies.textInserter.insert(
+                text: textToInsert,
+                requiredTargetApp: nil,
+                allowClipboardFallback: true
+            )
+            switch outcome {
+            case .pasted, .skippedEmpty, .targetAppNotFocused:
+                break
+            case .copiedToClipboardFallback, .accessibilityUnavailable:
+                self.showTransientNotice("Copied to clipboard. Grant Accessibility to auto-paste.")
+            case .blockedBySecureInput:
+                self.showTransientNotice("Secure input is active. Paste skipped.")
+            }
+        }
+        menuPasteTask = task
     }
 
     public func clearRecentTranscripts() {
@@ -957,10 +1153,24 @@ public final class DictationCoordinator {
         }
     }
 
-    private func runStartSequence(forRun run: UInt64) async {
+    private func runStartSequence(forRun run: UInt64, priorCaptureStart: Task<Void, Never>?) async {
         defer {
             if session.run == run {
                 captureStartTask = nil
+            }
+        }
+
+        // Wait for any cancelled prior start sequence and any in-flight audio drain before opening capture.
+        if let priorCaptureStart {
+            await priorCaptureStart.value
+            guard !Task.isCancelled, session.run == run else {
+                return
+            }
+        }
+        if let inFlightDrain = activeStopDrain?.task {
+            await inFlightDrain.value
+            guard !Task.isCancelled, session.run == run else {
+                return
             }
         }
 
@@ -1005,6 +1215,17 @@ public final class DictationCoordinator {
         guard !Task.isCancelled, session.run == run else {
             return
         }
+
+        // If an earlier session's deferred tail is waiting for this same app, flush it first so order stays intact.
+        if let deferred = deferredTailPaste,
+            deferred.targetApp.processIdentifier == pinnedTargetApp?.processIdentifier
+        {
+            await attemptDeferredTailPasteNow()
+            guard !Task.isCancelled, session.run == run else {
+                return
+            }
+        }
+
         continuousState = ActiveContinuousState(
             session: ContinuousTranscriptionSession(configuration: timing.continuousConfiguration),
             pinnedTargetApp: pinnedTargetApp
@@ -1020,19 +1241,31 @@ public final class DictationCoordinator {
                 }
             }
         } catch {
-            continuousState = nil
+            if session.run == run {
+                continuousState = nil
+            }
             failSession("Could not start microphone capture: \(error.localizedDescription)", forRun: run)
             return
         }
 
         guard !Task.isCancelled, session.run == run else {
-            continuousState = nil
+            if session.run == run {
+                continuousState = nil
+            }
             await dependencies.audioCapture.cancelCapture()
             return
         }
 
         if session.phase == .stopping {
             captureStartTask = nil
+            let capturedContinuous = continuousState
+            continuousState = nil
+            pendingStopDrain = PendingStopDrain(
+                run: run,
+                continuous: capturedContinuous,
+                model: activeModel,
+                settings: settings
+            )
             stopTask?.cancel()
             stopTask = Task { [weak self] in
                 await self?.runStopSequence(forRun: run, waitStopTail: true)
@@ -1065,10 +1298,50 @@ public final class DictationCoordinator {
             return
         }
 
+        let drain =
+            pendingStopDrain
+            ?? PendingStopDrain(
+                run: run,
+                continuous: continuousState,
+                model: activeModel,
+                settings: settings
+            )
+        if pendingStopDrain?.run == run {
+            pendingStopDrain = nil
+        }
+        continuousState = nil
+
+        let drainTask = startSerializedStopDrain(for: drain)
+        await drainTask.value
+    }
+
+    @discardableResult
+    private func startSerializedStopDrain(for drain: PendingStopDrain) -> Task<Void, Never> {
+        let previous = activeStopDrain?.task
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled else {
+                return
+            }
+            await self.drainAndEnqueueFinalization(for: drain)
+        }
+        activeStopDrain = (drain.run, task)
+        Task { @MainActor [weak self] in
+            await task.value
+            if let self, self.activeStopDrain?.task == task {
+                self.activeStopDrain = nil
+            }
+        }
+        return task
+    }
+
+    private func drainAndEnqueueFinalization(for drain: PendingStopDrain) async {
         var samples = await dependencies.audioCapture.stopCapture()
-        audioMeterNormalizer.reset()
-        audioBands = .zero
-        guard !Task.isCancelled, session.run == run else {
+        if session.run == drain.run {
+            audioMeterNormalizer.reset()
+            audioBands = .zero
+        }
+        guard !Task.isCancelled else {
             SecureMemory.zero(&samples)
             return
         }
@@ -1077,35 +1350,89 @@ public final class DictationCoordinator {
         if let inFlightInsert = activeIncrementalInsertTask {
             await inFlightInsert.value
         }
-        guard !Task.isCancelled, session.run == run else {
+        guard !Task.isCancelled else {
             SecureMemory.zero(&samples)
             return
         }
 
-        await playCueIfEnabled(.stop)
-        guard !Task.isCancelled, session.run == run else {
-            SecureMemory.zero(&samples)
-            return
+        if session.run == drain.run {
+            await playCueIfEnabled(.stop)
+            guard !Task.isCancelled else {
+                SecureMemory.zero(&samples)
+                return
+            }
         }
 
-        let activeContinuous = continuousState
-        continuousState = nil
+        enqueueFinalizationJobIfNeeded(samples: &samples, drain: drain)
+    }
 
-        if let activeContinuous, activeContinuous.session.didCommitAnyChunk {
-            await finalizeContinuousAndInsert(samples: samples, continuous: activeContinuous, forRun: run)
-            return
-        }
+    private func enqueueFinalizationJobIfNeeded(samples: inout [Float], drain: PendingStopDrain) {
+        let hasCommittedChunks = drain.continuous?.session.didCommitAnyChunk == true
+        let hasSpeech =
+            samples.count >= timing.minimumAudioSamples
+            && SpeechAudioGate.containsSpeech(samples)
 
-        guard samples.count >= timing.minimumAudioSamples, SpeechAudioGate.containsSpeech(samples) else {
+        guard hasCommittedChunks || hasSpeech else {
             SecureMemory.zero(&samples)
-            session.apply(.finish)
-            if !activatePendingDownloadedModelIfNeeded() {
-                scheduleIdleModelUnload()
+            if session.run == drain.run {
+                session.apply(.finish)
+                if !activatePendingDownloadedModelIfNeeded() {
+                    scheduleIdleModelUnload()
+                }
             }
             return
         }
 
-        await transcribeAndInsert(samples: samples, forRun: run)
+        var ownedSamples: [Float] = []
+        swap(&ownedSamples, &samples)
+        enqueueFinalizationJob(
+            FinalizationJob(
+                run: drain.run,
+                samples: ownedSamples,
+                continuous: drain.continuous,
+                pinnedTargetApp: drain.continuous?.pinnedTargetApp,
+                model: drain.model,
+                settings: drain.settings
+            )
+        )
+    }
+
+    private func enqueueFinalizationJob(_ job: FinalizationJob) {
+        let previous = backgroundFinalizationTail
+        let jobID = UUID()
+        var createdTask: Task<Void, Never>?
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            await previous?.value
+            guard let self else {
+                SecureMemory.zero(&job.samples)
+                return
+            }
+            defer {
+                self.allFinalizationTasks[jobID] = nil
+                if self.foregroundFinalizationTask?.run == job.run {
+                    self.foregroundFinalizationTask = nil
+                }
+                if let createdTask, self.backgroundFinalizationTail == createdTask {
+                    self.backgroundFinalizationTail = nil
+                }
+                if self.allFinalizationTasks.isEmpty, self.session.phase == .idle {
+                    if !self.activatePendingDownloadedModelIfNeeded() {
+                        self.scheduleIdleModelUnload()
+                    }
+                }
+            }
+            guard !Task.isCancelled else {
+                SecureMemory.zero(&job.samples)
+                return
+            }
+            await self.executeFinalizationJob(job)
+        }
+        createdTask = task
+        allFinalizationTasks[jobID] = task
+        backgroundFinalizationTail = task
+        if session.run == job.run {
+            foregroundFinalizationTask = (job.run, task)
+        }
     }
 
     private func startContinuousTranscriptionLoop(forRun run: UInt64) {
@@ -1300,6 +1627,10 @@ public final class DictationCoordinator {
     }
 
     private func flushPendingIncrementalInsertion(forRun run: UInt64) async {
+        // Ensure any earlier finished dictation completes its paste before this session inserts text.
+        if let priorFinalization = backgroundFinalizationTail {
+            await priorFinalization.value
+        }
         while let inFlight = activeIncrementalInsertTask {
             await inFlight.value
         }
@@ -1327,7 +1658,17 @@ public final class DictationCoordinator {
         guard let latestPending = continuousState?.pendingInsertionText, !latestPending.isEmpty else {
             return
         }
-        let textToFlush = latestPending
+        // Flush any earlier deferred paste targeting this same app first so chronological order stays intact.
+        if deferredTailPaste?.targetApp.processIdentifier == pinnedApp.processIdentifier {
+            await attemptDeferredTailPasteNow()
+            guard !Task.isCancelled, session.run == run, session.phase == .listening else {
+                return
+            }
+        }
+        guard let refreshedPending = continuousState?.pendingInsertionText, !refreshedPending.isEmpty else {
+            return
+        }
+        let textToFlush = refreshedPending
         let insertTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.session.run == run, self.session.phase == .listening else {
                 return
@@ -1363,120 +1704,148 @@ public final class DictationCoordinator {
         }
     }
 
-    private func finalizeContinuousAndInsert(
-        samples: [Float],
-        continuous: ActiveContinuousState,
-        forRun run: UInt64
-    ) async {
-        var workingSamples = samples
-        var workingContinuous = continuous
-        let model = activeModel
-        let languageHint = DictationLanguage.engineHint(for: model, selectedCode: settings.languageCode)
+    private func executeFinalizationJob(_ job: FinalizationJob) async {
+        var workingSamples: [Float] = []
+        swap(&workingSamples, &job.samples)
+        var workingContinuous = job.continuous
+        let model = job.model
+        let jobSettings = job.settings
+        let languageHint = DictationLanguage.engineHint(for: model, selectedCode: jobSettings.languageCode)
 
         defer {
-            if session.run == run {
+            if session.run == job.run {
                 isLoadingModelForTranscription = false
                 isInsertingTranscript = false
             }
         }
 
         do {
-            let finalOutput: TranscriptionOutput
-            let remainingSampleCount: Int
-            if workingSamples.count >= timing.minimumAudioSamples,
-                SpeechAudioGate.containsSpeech(workingSamples)
-            {
-                let needsLoad = await dependencies.speechEngine.status(for: model) != .loaded
-                if needsLoad, !Task.isCancelled, session.run == run {
-                    isLoadingModelForTranscription = true
-                }
-                try await dependencies.speechEngine.loadModel(model)
-                guard !Task.isCancelled, session.run == run else {
-                    SecureMemory.zero(&workingSamples)
-                    return
-                }
-                isLoadingModelForTranscription = false
-                await refreshModelStatuses()
-                guard !Task.isCancelled, session.run == run else {
-                    SecureMemory.zero(&workingSamples)
-                    return
+            let fullHistoryText: String
+            let textToInsert: String
+
+            if var activeContinuous = workingContinuous, activeContinuous.session.didCommitAnyChunk {
+                let finalOutput: TranscriptionOutput
+                let remainingSampleCount: Int
+                if workingSamples.count >= timing.minimumAudioSamples,
+                    SpeechAudioGate.containsSpeech(workingSamples)
+                {
+                    try await ensureModelLoadedForFinalization(model, jobRun: job.run)
+                    guard !Task.isCancelled else {
+                        SecureMemory.zero(&workingSamples)
+                        return
+                    }
+                    finalOutput = try await dependencies.speechEngine.transcribeDetailed(
+                        samples: workingSamples,
+                        model: model,
+                        languageCode: languageHint,
+                        vocabulary: jobSettings.vocabulary,
+                        contextPrompt: activeContinuous.session.contextPrompt
+                    )
+                    remainingSampleCount = workingSamples.count
+                    guard !Task.isCancelled else {
+                        SecureMemory.zero(&workingSamples)
+                        return
+                    }
+                } else {
+                    finalOutput = TranscriptionOutput(text: "")
+                    remainingSampleCount = 0
                 }
 
-                finalOutput = try await dependencies.speechEngine.transcribeDetailed(
+                let finalResult = activeContinuous.session.finalize(
+                    output: finalOutput,
+                    remainingSampleCount: remainingSampleCount,
+                    model: model,
+                    settings: jobSettings
+                )
+                workingContinuous = activeContinuous
+                fullHistoryText = finalResult.fullTranscript
+                textToInsert = activeContinuous.pendingInsertionText + finalResult.insertionText
+            } else {
+                try await ensureModelLoadedForFinalization(model, jobRun: job.run)
+                guard !Task.isCancelled else {
+                    SecureMemory.zero(&workingSamples)
+                    return
+                }
+                let rawTranscript = try await dependencies.speechEngine.transcribe(
                     samples: workingSamples,
                     model: model,
                     languageCode: languageHint,
-                    vocabulary: settings.vocabulary,
-                    contextPrompt: workingContinuous.session.contextPrompt
+                    vocabulary: jobSettings.vocabulary
                 )
-                remainingSampleCount = workingSamples.count
-                guard !Task.isCancelled, session.run == run else {
+                guard !Task.isCancelled else {
                     SecureMemory.zero(&workingSamples)
                     return
                 }
-            } else {
-                finalOutput = TranscriptionOutput(text: "")
-                remainingSampleCount = 0
+                let processed = DictationTextPipeline.process(rawTranscript, model: model, settings: jobSettings)
+                fullHistoryText = processed.trimmingCharacters(in: .whitespacesAndNewlines)
+                textToInsert = DictationTextPipeline.insertionText(processed, settings: jobSettings)
             }
 
-            let finalResult = workingContinuous.session.finalize(
-                output: finalOutput,
-                remainingSampleCount: remainingSampleCount,
-                model: model,
-                settings: settings
-            )
-
-            clearRetainedRetrySamples()
+            if session.run == job.run {
+                clearRetainedRetrySamples()
+            }
             SecureMemory.zero(&workingSamples)
 
-            if !finalResult.fullTranscript.isEmpty {
-                recordTranscript(finalResult.fullTranscript)
+            if !fullHistoryText.isEmpty {
+                recordTranscript(fullHistoryText)
             }
 
-            let textToInsert = workingContinuous.pendingInsertionText + finalResult.insertionText
             if !textToInsert.isEmpty {
-                // Begin dismissing the floating pill before pasting so the fade-out hands off into the inserted text.
-                isInsertingTranscript = true
-                await Task.yield()
-                guard !Task.isCancelled, session.run == run else {
-                    return
+                let isForeground = session.run == job.run
+                if isForeground {
+                    // Begin dismissing the floating pill before pasting so the fade-out hands off into inserted text.
+                    isInsertingTranscript = true
+                    await Task.yield()
+                    guard !Task.isCancelled else {
+                        return
+                    }
                 }
 
-                let requiredTarget = workingContinuous.didPasteAnyChunk ? workingContinuous.pinnedTargetApp : nil
+                let stillForeground = session.run == job.run
+                let didPasteEarlier = workingContinuous?.didPasteAnyChunk == true
+                // Require the original app when earlier chunks were pasted there or when a newer session already started.
+                let requiredTarget = (didPasteEarlier || !stillForeground) ? job.pinnedTargetApp : nil
+                if let targetApp = requiredTarget ?? job.pinnedTargetApp,
+                    deferredTailPaste?.targetApp.processIdentifier == targetApp.processIdentifier
+                {
+                    await attemptDeferredTailPasteNow()
+                    guard !Task.isCancelled else {
+                        return
+                    }
+                }
                 let outcome = await dependencies.textInserter.insert(
                     text: textToInsert,
                     requiredTargetApp: requiredTarget,
-                    allowClipboardFallback: true
+                    allowClipboardFallback: stillForeground
                 )
-                guard !Task.isCancelled, session.run == run else {
+                if session.run == job.run {
+                    isInsertingTranscript = false
+                }
+                guard !Task.isCancelled else {
                     return
                 }
-                isInsertingTranscript = false
 
                 switch outcome {
                 case .pasted, .skippedEmpty:
                     break
                 case .copiedToClipboardFallback, .accessibilityUnavailable:
-                    showTransientNotice("Copied to clipboard. Grant Accessibility to auto-paste.")
+                    if session.run == job.run {
+                        showTransientNotice("Copied to clipboard. Grant Accessibility to auto-paste.")
+                    }
                 case .blockedBySecureInput:
-                    showTransientNotice("Secure input is active. Paste skipped.")
+                    if session.run == job.run {
+                        showTransientNotice("Secure input is active. Paste skipped.")
+                    }
                 case .targetAppNotFocused:
-                    if !textToInsert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        await dependencies.textInserter.copyToClipboard(text: textToInsert)
-                        if let appName = workingContinuous.pinnedTargetApp?.localizedName, !appName.isEmpty {
-                            showTransientNotice(
-                                "Left \(appName) during dictation. Copied remaining text to clipboard."
-                            )
-                        } else {
-                            showTransientNotice(
-                                "Switched apps during dictation. Copied remaining text to clipboard."
-                            )
-                        }
+                    if !textToInsert.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        let pinnedApp = job.pinnedTargetApp
+                    {
+                        scheduleDeferredTailPaste(text: textToInsert, targetApp: pinnedApp)
                     }
                 }
             }
 
-            guard !Task.isCancelled, session.run == run else {
+            guard !Task.isCancelled, session.run == job.run else {
                 return
             }
             session.apply(.finish)
@@ -1487,106 +1856,32 @@ public final class DictationCoordinator {
             SecureMemory.zero(&workingSamples)
             return
         } catch {
-            guard !Task.isCancelled, session.run == run else {
+            guard !Task.isCancelled else {
                 SecureMemory.zero(&workingSamples)
                 return
             }
-            retainSamplesForRetry(workingSamples, continuousState: workingContinuous)
-            failSession(error.localizedDescription, forRun: run)
+            if session.run == job.run {
+                retainSamplesForRetry(workingSamples, continuousState: workingContinuous)
+                failSession(error.localizedDescription, forRun: job.run)
+            } else {
+                SecureMemory.zero(&workingSamples)
+                showTransientNotice("Previous dictation failed to transcribe.")
+            }
         }
     }
 
-    private func transcribeAndInsert(samples: [Float], forRun run: UInt64) async {
-        var workingSamples = samples
-        let model = activeModel
-        let languageHint = DictationLanguage.engineHint(for: model, selectedCode: settings.languageCode)
-
-        defer {
-            if session.run == run {
-                isLoadingModelForTranscription = false
-                isInsertingTranscript = false
-            }
+    private func ensureModelLoadedForFinalization(_ model: SpeechModelDescriptor, jobRun: UInt64) async throws {
+        let needsLoad = await dependencies.speechEngine.status(for: model) != .loaded
+        if needsLoad, !Task.isCancelled, session.run == jobRun {
+            isLoadingModelForTranscription = true
         }
-
-        do {
-            let needsLoad = await dependencies.speechEngine.status(for: model) != .loaded
-            if needsLoad, !Task.isCancelled, session.run == run {
-                isLoadingModelForTranscription = true
-            }
-            try await dependencies.speechEngine.loadModel(model)
-            guard !Task.isCancelled, session.run == run else {
-                SecureMemory.zero(&workingSamples)
-                return
-            }
+        try await dependencies.speechEngine.loadModel(model)
+        if session.run == jobRun {
             isLoadingModelForTranscription = false
-            await refreshModelStatuses()
-            guard !Task.isCancelled, session.run == run else {
-                SecureMemory.zero(&workingSamples)
-                return
-            }
-
-            let rawTranscript = try await dependencies.speechEngine.transcribe(
-                samples: workingSamples,
-                model: model,
-                languageCode: languageHint,
-                vocabulary: settings.vocabulary
-            )
-            guard !Task.isCancelled, session.run == run else {
-                SecureMemory.zero(&workingSamples)
-                return
-            }
-
-            let processed = DictationTextPipeline.process(rawTranscript, model: model, settings: settings)
-            clearRetainedRetrySamples()
-            SecureMemory.zero(&workingSamples)
-
-            if !processed.isEmpty {
-                let historyText = processed.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !historyText.isEmpty {
-                    recordTranscript(historyText)
-                }
-                let textToInsert = DictationTextPipeline.insertionText(processed, settings: settings)
-                // Begin dismissing the floating pill before pasting so the fade-out hands off into the inserted text.
-                isInsertingTranscript = true
-                await Task.yield()
-                guard !Task.isCancelled, session.run == run else {
-                    return
-                }
-                let outcome = await dependencies.textInserter.insert(text: textToInsert)
-                guard !Task.isCancelled, session.run == run else {
-                    return
-                }
-                isInsertingTranscript = false
-                switch outcome {
-                case .pasted, .skippedEmpty:
-                    break
-                case .copiedToClipboardFallback, .accessibilityUnavailable:
-                    showTransientNotice("Copied to clipboard. Grant Accessibility to auto-paste.")
-                case .blockedBySecureInput:
-                    showTransientNotice("Secure input is active. Paste skipped.")
-                case .targetAppNotFocused:
-                    break
-                }
-            }
-
-            guard !Task.isCancelled, session.run == run else {
-                return
-            }
-            session.apply(.finish)
-            if !activatePendingDownloadedModelIfNeeded() {
-                scheduleIdleModelUnload()
-            }
-        } catch is CancellationError {
-            SecureMemory.zero(&workingSamples)
-            return
-        } catch {
-            guard !Task.isCancelled, session.run == run else {
-                SecureMemory.zero(&workingSamples)
-                return
-            }
-            retainSamplesForRetry(workingSamples)
-            failSession(error.localizedDescription, forRun: run)
         }
+        try Task.checkCancellation()
+        await refreshModelStatuses()
+        try Task.checkCancellation()
     }
 
     private func retainSamplesForRetry(
@@ -1618,8 +1913,8 @@ public final class DictationCoordinator {
         retryExpiryTask = nil
         retainedContinuousStateForRetry = nil
         if var existing = retainedSamplesForRetry {
-            SecureMemory.zero(&existing)
             retainedSamplesForRetry = nil
+            SecureMemory.zero(&existing)
         }
     }
 
@@ -1693,7 +1988,7 @@ public final class DictationCoordinator {
     private func scheduleIdleModelUnload() {
         unloadTask?.cancel()
         unloadTask = nil
-        guard let delay = settings.modelUnloadDelay.duration else {
+        guard allFinalizationTasks.isEmpty, let delay = settings.modelUnloadDelay.duration else {
             return
         }
         unloadTask = Task { [weak self] in
@@ -1707,7 +2002,7 @@ public final class DictationCoordinator {
                     return
                 }
             }
-            guard !Task.isCancelled, self.session.phase == .idle else {
+            guard !Task.isCancelled, self.session.phase == .idle, self.allFinalizationTasks.isEmpty else {
                 return
             }
             await self.dependencies.speechEngine.unloadAllModels()
@@ -1842,6 +2137,114 @@ public final class DictationCoordinator {
         }
     }
 
+    private func scheduleDeferredTailPaste(text: String, targetApp: InsertionTargetApp) {
+        let timeout = timing.deferredInsertionTimeout
+        let pollInterval = timing.deferredInsertionPollInterval
+        guard timeout > .zero, pollInterval > .zero else {
+            return
+        }
+
+        // Preserve earlier deferred text when another deferred paste arrives for the same app.
+        let combinedText: String
+        if let existing = deferredTailPaste, existing.targetApp.processIdentifier == targetApp.processIdentifier {
+            combinedText = existing.text + text
+        } else {
+            combinedText = text
+        }
+        deferredPasteTask?.cancel()
+        deferredPasteTask = nil
+        focusActivationFlushTask?.cancel()
+        focusActivationFlushTask = nil
+
+        let deferredID = UUID()
+        deferredTailPaste = DeferredTailPaste(id: deferredID, text: combinedText, targetApp: targetApp)
+        let deadline = dependencies.clock.now() + timeout
+        deferredPasteTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.deferredTailPaste?.id == deferredID else {
+                    return
+                }
+                let remaining = deadline - self.dependencies.clock.now()
+                guard remaining > .zero else {
+                    if self.deferredTailPaste?.id == deferredID {
+                        self.clearDeferredTailPaste()
+                    }
+                    return
+                }
+                let sleepDuration = remaining < pollInterval ? remaining : pollInterval
+                do {
+                    try await self.dependencies.clock.sleep(for: sleepDuration)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self.deferredTailPaste?.id == deferredID else {
+                    return
+                }
+                await self.attemptDeferredTailPasteNow()
+                if self.deferredTailPaste?.id != deferredID {
+                    return
+                }
+            }
+        }
+    }
+
+    private func attemptDeferredTailPasteNow() async {
+        guard !isAttemptingDeferredPaste, let deferred = deferredTailPaste else {
+            return
+        }
+        isAttemptingDeferredPaste = true
+        defer {
+            isAttemptingDeferredPaste = false
+        }
+        let outcome = await dependencies.textInserter.insert(
+            text: deferred.text,
+            requiredTargetApp: deferred.targetApp,
+            allowClipboardFallback: false
+        )
+        // Always consume already-pasted text even if the caller's task was cancelled during clipboard restore.
+        switch outcome {
+        case .pasted, .skippedEmpty, .accessibilityUnavailable, .copiedToClipboardFallback:
+            if var current = deferredTailPaste, current.id == deferred.id {
+                if current.text == deferred.text {
+                    clearDeferredTailPaste()
+                } else if current.text.hasPrefix(deferred.text) {
+                    current.text.removeFirst(deferred.text.count)
+                    deferredTailPaste = current
+                }
+            } else if var current = deferredTailPaste,
+                current.targetApp.processIdentifier == deferred.targetApp.processIdentifier,
+                current.text.hasPrefix(deferred.text)
+            {
+                current.text.removeFirst(deferred.text.count)
+                if current.text.isEmpty {
+                    clearDeferredTailPaste()
+                } else {
+                    deferredTailPaste = current
+                }
+            }
+        case .targetAppNotFocused, .blockedBySecureInput:
+            break
+        }
+    }
+
+    private func clearDeferredTailPaste() {
+        deferredPasteTask?.cancel()
+        deferredPasteTask = nil
+        focusActivationFlushTask?.cancel()
+        focusActivationFlushTask = nil
+        deferredTailPaste = nil
+    }
+
+    private func cancelAllFinalizationTasks() {
+        foregroundFinalizationTask = nil
+        backgroundFinalizationTail = nil
+        let tasks = Array(allFinalizationTasks.values)
+        allFinalizationTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
     private func cancelContinuousTasks() {
         continuousTask?.cancel()
         continuousTask = nil
@@ -1871,6 +2274,9 @@ public final class DictationCoordinator {
         noticeTask = nil
         retryExpiryTask?.cancel()
         retryExpiryTask = nil
+        menuPasteTask?.cancel()
+        menuPasteTask = nil
+        clearDeferredTailPaste()
     }
 
     private func persistSettings() {

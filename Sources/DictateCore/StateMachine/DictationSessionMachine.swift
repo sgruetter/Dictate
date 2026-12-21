@@ -9,9 +9,9 @@ public enum DictationPhase: Equatable, Sendable {
 
     public var canStart: Bool {
         switch self {
-        case .idle, .error:
+        case .idle, .error, .stopping:
             return true
-        case .starting, .listening, .stopping:
+        case .starting, .listening:
             return false
         }
     }

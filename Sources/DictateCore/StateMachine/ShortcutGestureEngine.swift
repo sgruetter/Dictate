@@ -3,7 +3,8 @@ import Foundation
 public enum ShortcutInputEvent: Equatable, Sendable {
     case shortcutDown(at: Duration, isSingleModifier: Bool)
     case shortcutUp(at: Duration)
-    case otherKeyPressed
+    case otherKeyPressed(at: Duration)
+    case modifierReleasedExternally
     case escapePressed
 }
 
@@ -17,6 +18,9 @@ public enum ShortcutAction: Equatable, Sendable {
 /// Resolves `auto`, `hold`, and `toggle` shortcut gestures, including single-modifier chord cancellation.
 public struct ShortcutGestureEngine: Sendable {
     public static let autoHoldThreshold: Duration = .milliseconds(300)
+    /// Cancels a single-modifier trigger only when another key is chorded immediately (for example,
+    /// `Option + 8` or `Option + e`); once dictation is established, only Escape cancels.
+    public static let singleModifierChordCancelWindow: Duration = .milliseconds(300)
 
     private struct ActivePress: Sendable {
         let pressedAt: Duration
@@ -55,8 +59,16 @@ public struct ShortcutGestureEngine: Sendable {
             activePress = nil
             return (canCancel ?? isUnderway) ? .cancel : .none
 
-        case .otherKeyPressed:
+        case .modifierReleasedExternally:
+            activePress = nil
+            return .none
+
+        case .otherKeyPressed(let timestamp):
             guard var press = activePress, press.isSingleModifier else {
+                return .none
+            }
+            let elapsed = timestamp - press.pressedAt
+            guard elapsed < Self.singleModifierChordCancelWindow else {
                 return .none
             }
             let shouldCancel = press.startedDictation && !press.chordedWithOtherKey && isUnderway

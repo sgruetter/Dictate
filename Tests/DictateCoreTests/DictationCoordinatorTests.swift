@@ -138,6 +138,8 @@ private actor FakeSpeechEngine: SpeechTranscribing {
     var pauseNextDownload = false
     var loadGate: CheckedContinuation<Void, Never>?
     var pauseNextLoad = false
+    var transcribeGate: CheckedContinuation<Void, Never>?
+    var pauseNextTranscribe = false
     var downloadedModelIDs: [String] = []
     var loadedModelIDs: Set<String> = []
     var unloadCount = 0
@@ -198,6 +200,19 @@ private actor FakeSpeechEngine: SpeechTranscribing {
         loadGate = nil
     }
 
+    func setPauseNextTranscribe(_ pause: Bool) {
+        pauseNextTranscribe = pause
+    }
+
+    var isPausedInTranscribe: Bool {
+        transcribeGate != nil
+    }
+
+    func resumePausedTranscribe() {
+        transcribeGate?.resume()
+        transcribeGate = nil
+    }
+
     func deleteModel(_ model: SpeechModelDescriptor) async throws {
         loadedModelIDs.remove(model.id)
         statuses[model.id] = .notDownloaded
@@ -233,11 +248,19 @@ private actor FakeSpeechEngine: SpeechTranscribing {
         transcribeCount += 1
         lastLanguageHint = languageCode
         lastVocabulary = vocabulary
+        let capturedTranscript = transcriptToReturn
+        if pauseNextTranscribe {
+            pauseNextTranscribe = false
+            await withCheckedContinuation { continuation in
+                transcribeGate = continuation
+            }
+        }
+        try Task.checkCancellation()
         if shouldFailNextTranscription {
             shouldFailNextTranscription = false
             throw SpeechEngineError.transcriptionFailed("Simulated engine failure")
         }
-        return transcriptToReturn
+        return capturedTranscript
     }
 
     func transcribeDetailed(
@@ -1770,8 +1793,8 @@ struct DictationCoordinatorTests {
         )
     }
 
-    @Test("Stopping in a different app after incremental pastes copies remaining text to clipboard with notice")
-    func stoppingInDifferentAppAfterIncrementalPasteCopiesRemainingToClipboard() async {
+    @Test("Stopping in a different app defers remaining paste silently until focus returns within 60 seconds")
+    func stoppingInDifferentAppDefersRemainingPasteUntilFocusReturns() async {
         let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
         let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
@@ -1815,20 +1838,125 @@ struct DictationCoordinatorTests {
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is pasted."] })
 
-        // Switch away to Safari and stop there -> remaining tail must not paste into Safari.
+        // Switch away to Safari and stop -> remaining tail waits silently without overwriting clipboard or showing a notice.
         await fixture.inserter.setActiveTargetApp(browserApp)
         fixture.coordinator.stopDictation()
         await fixture.advanceClock(by: .milliseconds(250))
         #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
 
         #expect(await fixture.inserter.insertedTexts == ["First sentence is pasted."])
-        #expect(await fixture.inserter.copiedTexts == [" Second sentence starts here. "])
-        #expect(
-            fixture.coordinator.transientNotice == "Left Notes during dictation. Copied remaining text to clipboard."
-        )
+        #expect(await fixture.inserter.copiedTexts.isEmpty)
+        #expect(fixture.coordinator.transientNotice == nil)
         #expect(
             fixture.coordinator.recentTranscripts.first?.text
                 == "First sentence is pasted. Second sentence starts here."
+        )
+
+        // Stay in Safari briefly; nothing pastes into Safari.
+        await fixture.advanceClock(by: .milliseconds(500))
+        #expect(await fixture.inserter.insertedTexts == ["First sentence is pasted."])
+
+        // Return to Notes within 60 seconds -> deferred tail pastes automatically.
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.advanceClock(by: .milliseconds(500))
+        #expect(
+            await fixture.waitUntil {
+                await fixture.inserter.insertedTexts == [
+                    "First sentence is pasted.",
+                    " Second sentence starts here. ",
+                ]
+            }
+        )
+    }
+
+    @Test("Deferred post-stop paste expires cleanly after 60 seconds without returning to the original app")
+    func deferredPostStopPasteExpiresAfterTimeout() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+
+        let pass = TranscriptionOutput(
+            text: "First sentence is pasted. Second sentence starts",
+            segments: [
+                TimedTranscriptSegment(
+                    text: "First sentence is pasted. Second sentence starts",
+                    startTime: 0.0,
+                    endTime: 5.0,
+                    words: [
+                        TimedTranscriptWord(text: "First", startTime: 0.0, endTime: 0.4),
+                        TimedTranscriptWord(text: "sentence", startTime: 0.5, endTime: 1.0),
+                        TimedTranscriptWord(text: "is", startTime: 1.1, endTime: 1.3),
+                        TimedTranscriptWord(text: "pasted.", startTime: 1.4, endTime: 2.0),
+                        TimedTranscriptWord(text: "Second", startTime: 2.6, endTime: 3.0),
+                        TimedTranscriptWord(text: "sentence", startTime: 3.1, endTime: 3.6),
+                        TimedTranscriptWord(text: "starts", startTime: 3.7, endTime: 4.2),
+                    ]
+                )
+            ]
+        )
+        let finalPass = TranscriptionOutput(
+            text: "Second sentence expires.",
+            segments: [
+                TimedTranscriptSegment(text: "Second sentence expires.", startTime: 0.2, endTime: 2.5)
+            ]
+        )
+        await fixture.speech.enqueueDetailedOutputs([pass, pass, finalPass])
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
+        #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
+        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is pasted."] })
+
+        await fixture.inserter.setActiveTargetApp(browserApp)
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+
+        // Advance past the 60-second window while staying in Safari.
+        await fixture.advanceClock(by: .seconds(61))
+        #expect(await fixture.waitUntil { fixture.clock.waiterCount == 0 })
+
+        // Returning to Notes after expiry does not paste stale text; full transcript remains in history.
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        #expect(await fixture.inserter.insertedTexts == ["First sentence is pasted."])
+        #expect(
+            fixture.coordinator.recentTranscripts.first?.text == "First sentence is pasted. Second sentence expires."
+        )
+    }
+
+    @Test("Pasting a transcript from history waits for menu dismissal and pastes directly")
+    func pasteTranscriptFromHistoryPastesDirectly() async throws {
+        let fixture = CoordinatorFixture(
+            settings: DictationSettings(
+                modelUnloadDelay: .never,
+                transcriptHistoryLimit: .entries10,
+                persistRecentTranscripts: true
+            ),
+            initialStoredTranscripts: [RecentTranscript(text: "Saved paragraph.")]
+        )
+        await fixture.coordinator.bootstrap()
+
+        let entry = try #require(fixture.coordinator.recentTranscripts.first)
+        fixture.coordinator.pasteTranscript(entry)
+        await fixture.advanceClock(by: .milliseconds(120))
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["Saved paragraph. "] })
+        #expect(fixture.coordinator.transientNotice == nil)
+
+        // Falls back to clipboard copy with notice when Accessibility is missing.
+        await fixture.inserter.setOutcome(.copiedToClipboardFallback)
+        fixture.coordinator.pasteTranscript(entry)
+        await fixture.advanceClock(by: .milliseconds(120))
+        #expect(
+            await fixture.waitUntil {
+                fixture.coordinator.transientNotice?.contains("Accessibility") == true
+            }
         )
     }
 
@@ -2055,5 +2183,146 @@ struct DictationCoordinatorTests {
             fixture.coordinator.recentTranscripts.first?.text
                 == "First sentence is done. Second sentence finishes here. Third starts now and continues cleanly."
         )
+    }
+
+    @Test("Starting a new dictation while the previous one is transcribing finishes both in order without blocking")
+    func overlappingStartWhilePreviousTranscribingPreservesOrder() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.speech.setTranscript("First dictation.")
+        await fixture.speech.setPauseNextTranscribe(true)
+        await fixture.coordinator.bootstrap()
+
+        // Start and stop Dictation #1; pause inside its transcription pass.
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { await fixture.speech.isPausedInTranscribe })
+        #expect(fixture.coordinator.session.phase == .stopping)
+
+        // Immediately start Dictation #2 while Dictation #1 is still transcribing.
+        await fixture.speech.setTranscript("Second dictation.")
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        // Let Dictation #1 finish in the background while Dictation #2 keeps listening.
+        await fixture.speech.resumePausedTranscribe()
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First dictation. "] })
+        #expect(fixture.coordinator.session.phase == .listening)
+
+        // Stop Dictation #2 -> pastes second and keeps both in recentTranscripts in reverse-chronological order.
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(
+            await fixture.inserter.insertedTexts == [
+                "First dictation. ",
+                "Second dictation. ",
+            ]
+        )
+        #expect(fixture.coordinator.recentTranscripts.map(\.text) == ["Second dictation.", "First dictation."])
+    }
+
+    @Test("Starting a new dictation in a different app defers the prior dictation until original focus returns")
+    func overlappingStartInDifferentAppDefersPriorAndFlushesOnAppActivation() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let slackApp = InsertionTargetApp(processIdentifier: 300, localizedName: "Slack")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.speech.setTranscript("Notes paragraph.")
+        await fixture.speech.setPauseNextTranscribe(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { await fixture.speech.isPausedInTranscribe })
+
+        // Switch to Slack and start Dictation #2 immediately.
+        await fixture.inserter.setActiveTargetApp(slackApp)
+        await fixture.speech.setTranscript("Slack reply.")
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+
+        // Dictation #1 finishes while Slack is focused -> does not paste into Slack; defers for Notes.
+        await fixture.speech.resumePausedTranscribe()
+        #expect(await fixture.waitUntil { fixture.coordinator.recentTranscripts.first?.text == "Notes paragraph." })
+        #expect(await fixture.inserter.insertedTexts.isEmpty)
+
+        // Finish Dictation #2 in Slack -> pastes into Slack cleanly.
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250), waitingForAtLeast: 2)
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(await fixture.inserter.insertedTexts == ["Slack reply. "])
+
+        // Activate Notes -> focus activation handler flushes Notes paragraph after 80 ms settle delay.
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        fixture.coordinator.handleTargetAppActivated(notesApp)
+        await fixture.advanceClock(by: .milliseconds(80), waitingForAtLeast: 2)
+        #expect(
+            await fixture.waitUntil {
+                await fixture.inserter.insertedTexts == [
+                    "Slack reply. ",
+                    "Notes paragraph. ",
+                ]
+            }
+        )
+    }
+
+    @Test("Starting a new dictation during stop-tail drains the prior audio without losing it")
+    func startingDuringStopTailDrainsPriorAudioInBackground() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.speech.setTranscript("Rapid first.")
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        #expect(fixture.coordinator.session.phase == .stopping)
+
+        // Start Dictation #2 immediately before the 250 ms stop-tail elapses.
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["Rapid first. "] })
+
+        await fixture.speech.setTranscript("Rapid second.")
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        #expect(await fixture.inserter.insertedTexts == ["Rapid first. ", "Rapid second. "])
+    }
+
+    @Test("Cancelling a new dictation keeps an earlier background finalization alive and delays immediate model unload")
+    func cancellingNewDictationDoesNotAbortEarlierBackgroundFinalizationOrUnloadEarly() async {
+        let notesApp = InsertionTargetApp(processIdentifier: 100, localizedName: "Notes")
+        let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .immediately))
+        await fixture.inserter.setActiveTargetApp(notesApp)
+        await fixture.speech.setTranscript("Earlier dictation.")
+        await fixture.speech.setPauseNextTranscribe(true)
+        await fixture.coordinator.bootstrap()
+
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.stopDictation()
+        await fixture.advanceClock(by: .milliseconds(250))
+        #expect(await fixture.waitUntil { await fixture.speech.isPausedInTranscribe })
+
+        // Start and immediately cancel Dictation #2 while Dictation #1 is still transcribing.
+        fixture.coordinator.startDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .listening })
+        fixture.coordinator.cancelDictation()
+        #expect(await fixture.waitUntil { fixture.coordinator.session.phase == .idle })
+        // Model must not unload while Dictation #1 is still transcribing.
+        #expect(await fixture.speech.unloadCount == 0)
+
+        await fixture.speech.resumePausedTranscribe()
+        #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["Earlier dictation. "] })
+        // Once the last background finalization completes while idle, immediate unload fires cleanly.
+        #expect(await fixture.waitUntil { await fixture.speech.unloadCount == 1 })
     }
 }

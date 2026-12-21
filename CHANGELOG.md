@@ -4,6 +4,23 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Start dictating again without waiting**: You can now start a new dictation immediately while the previous one is still finishing transcription—the earlier dictation completes and pastes in order in the background (or waits for its original app if you switched windows) while your new dictation starts recording right away.
+- **Quick Vocabulary shortcut in the menu bar**: Added a **Vocabulary...** item directly to the menu-bar menu so you can jump straight to custom terms without navigating Settings.
+
+### Changed
+
+- **Seamless deferred pasting after switching windows**: If you switch to another window right after stopping a long dictation while the final words finish transcribing, Dictate now quietly waits up to 60 seconds and pastes the remaining text automatically as soon as you return to the original app.
+- **Direct one-click paste from history**: Renamed the menu-bar history menu to **Paste Transcript**—selecting any saved transcript now pastes it directly into your active cursor instead of only copying it to the clipboard.
+
+### Fixed
+
+- **Typing or switching windows no longer aborts dictation**: Once dictation is underway, pressing keys (such as `Cmd+Tab`, arrow keys, or typing) no longer cancels an active session—only `Escape` aborts dictation, while immediate symbol/accent chords on a single modifier still work normally.
+- **Floating pill waveform stays visible across window switches**: The floating dictation pill now keeps showing the live waveform when switching windows or spaces and reveals the cancel `X` button only while your pointer is actually hovering over it.
+
 ## [0.7.0] - 2026-12-21
 
 ### Added

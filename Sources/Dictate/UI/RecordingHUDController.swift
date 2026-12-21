@@ -21,6 +21,19 @@ private final class HoverTrackingView: NSView {
     var onHoverChange: ((Bool) -> Void)?
     private var hoverTrackingArea: NSTrackingArea?
 
+    func isPointerInside() -> Bool {
+        guard let window, window.isVisible else {
+            return false
+        }
+        let screenPoint = NSEvent.mouseLocation
+        guard window.frame.contains(screenPoint) else {
+            return false
+        }
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        let localPoint = convert(windowPoint, from: nil)
+        return bounds.contains(localPoint)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let existing = hoverTrackingArea {
@@ -34,11 +47,13 @@ private final class HoverTrackingView: NSView {
         )
         addTrackingArea(area)
         hoverTrackingArea = area
+        onHoverChange?(isPointerInside())
     }
 
     override func mouseEntered(with event: NSEvent) {
         _ = event
-        onHoverChange?(true)
+        // Verify the actual pointer location so window/space toggles cannot leave hover stuck on.
+        onHoverChange?(isPointerInside())
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -50,10 +65,12 @@ private final class HoverTrackingView: NSView {
 @MainActor
 final class RecordingHUDController {
     private static let fadeDuration: TimeInterval = 0.16
+    private static let hoverExitVerificationInterval: Duration = .milliseconds(120)
 
     private let coordinator: DictationCoordinator
     private let hoverState = HUDHoverState()
     private let panel: NonActivatingHUDPanel
+    private let rootContainer: HoverTrackingView
     private let hostingView: NSHostingView<RecordingPillView>
     private let glassContainerView: NSView?
     private var isObserving = false
@@ -61,6 +78,9 @@ final class RecordingHUDController {
     private var visibilityAnimationToken: UInt64 = 0
     private var isFadingOut = false
     private var pendingShowTask: Task<Void, Never>?
+    private var hoverVerificationTask: Task<Void, Never>?
+    private var hoverVerificationToken: UInt64 = 0
+    private var workspaceObservers: [any NSObjectProtocol] = []
 
     init(coordinator: DictationCoordinator) {
         self.coordinator = coordinator
@@ -97,10 +117,7 @@ final class RecordingHUDController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         let rootContainer = HoverTrackingView(frame: NSRect(x: 0, y: 0, width: 240, height: 48))
-        let state = hoverState
-        rootContainer.onHoverChange = { isHovered in
-            state.isHovered = isHovered
-        }
+        self.rootContainer = rootContainer
 
         if #available(macOS 26.0, *) {
             hostingView.autoresizingMask = [.width, .height]
@@ -123,6 +140,9 @@ final class RecordingHUDController {
         }
 
         self.panel = panel
+        rootContainer.onHoverChange = { [weak self] isHovered in
+            self?.syncHoverState(candidateHovered: isHovered)
+        }
     }
 
     func startObserving() {
@@ -131,6 +151,7 @@ final class RecordingHUDController {
         }
         isObserving = true
         observationGeneration &+= 1
+        installWorkspaceObservers()
         observeVisibility(generation: observationGeneration)
     }
 
@@ -140,10 +161,80 @@ final class RecordingHUDController {
         visibilityAnimationToken &+= 1
         pendingShowTask?.cancel()
         pendingShowTask = nil
+        removeWorkspaceObservers()
+        syncHoverState(candidateHovered: false)
         isFadingOut = false
-        hoverState.isHovered = false
         panel.alphaValue = 0
         panel.orderOut(nil)
+    }
+
+    private func syncHoverState(candidateHovered: Bool = true) {
+        let resolved = candidateHovered && coordinator.session.phase.isUnderway && rootContainer.isPointerInside()
+        if hoverState.isHovered != resolved {
+            hoverState.isHovered = resolved
+        }
+        if resolved {
+            startHoverExitVerification()
+        } else {
+            hoverVerificationToken &+= 1
+            hoverVerificationTask?.cancel()
+            hoverVerificationTask = nil
+        }
+    }
+
+    private func startHoverExitVerification() {
+        guard hoverVerificationTask == nil else {
+            return
+        }
+        hoverVerificationToken &+= 1
+        let token = hoverVerificationToken
+        // Only runs while hovered so missed AppKit mouseExited events (e.g. window/space switches) recover promptly.
+        hoverVerificationTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.hoverVerificationToken == token {
+                    self.hoverVerificationTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.hoverExitVerificationInterval)
+                guard let self, !Task.isCancelled, self.hoverVerificationToken == token else {
+                    return
+                }
+                guard self.hoverState.isHovered else {
+                    return
+                }
+                if !self.coordinator.session.phase.isUnderway || !self.rootContainer.isPointerInside() {
+                    self.hoverState.isHovered = false
+                    return
+                }
+            }
+        }
+    }
+
+    private func installWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else {
+            return
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+        ]
+        workspaceObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncHoverState()
+                }
+            }
+        }
+    }
+
+    private func removeWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
     }
 
     private func observeVisibility(generation: UInt64) {
@@ -185,9 +276,7 @@ final class RecordingHUDController {
     }
 
     private func showPanel() {
-        if !coordinator.session.phase.isUnderway {
-            hoverState.isHovered = false
-        }
+        syncHoverState()
         guard let screen = activeScreen() else {
             return
         }
@@ -283,7 +372,7 @@ final class RecordingHUDController {
     private func fadeOutPanel() {
         pendingShowTask?.cancel()
         pendingShowTask = nil
-        hoverState.isHovered = false
+        syncHoverState(candidateHovered: false)
         guard panel.isVisible, !isFadingOut else {
             return
         }

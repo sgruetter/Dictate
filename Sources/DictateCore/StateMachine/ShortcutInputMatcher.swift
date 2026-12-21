@@ -201,23 +201,40 @@ public struct ShortcutInputMatcher: Sendable {
         case .singleModifier(let modifierKind):
             switch event.kind {
             case .flagsChanged:
-                if event.keyCode == modifierKind.keyCode {
-                    let isFlagDown = event.rawModifiers.contains(modifierKind.modifierFlag)
-                    if !isFlagDown {
-                        activeBinding = nil
+                let isFlagDown = event.rawModifiers.contains(modifierKind.modifierFlag)
+                if !isFlagDown {
+                    activeBinding = nil
+                    if event.keyCode == modifierKind.keyCode {
                         return ShortcutMatchResult(
                             emittedEvent: .shortcutUp(at: event.timestamp),
                             shouldSwallow: false
                         )
                     }
+                    return ShortcutMatchResult(
+                        emittedEvent: .modifierReleasedExternally,
+                        shouldSwallow: false
+                    )
+                }
+                if event.keyCode == modifierKind.keyCode {
                     return .none
                 }
-                activeBinding = nil
-                return ShortcutMatchResult(emittedEvent: .otherKeyPressed, shouldSwallow: false)
+                return ShortcutMatchResult(
+                    emittedEvent: .otherKeyPressed(at: event.timestamp),
+                    shouldSwallow: false
+                )
 
             case .keyDown:
-                activeBinding = nil
-                return ShortcutMatchResult(emittedEvent: .otherKeyPressed, shouldSwallow: false)
+                if !event.rawModifiers.contains(modifierKind.modifierFlag) {
+                    activeBinding = nil
+                    return ShortcutMatchResult(
+                        emittedEvent: .modifierReleasedExternally,
+                        shouldSwallow: false
+                    )
+                }
+                return ShortcutMatchResult(
+                    emittedEvent: .otherKeyPressed(at: event.timestamp),
+                    shouldSwallow: false
+                )
 
             case .keyUp:
                 return .none

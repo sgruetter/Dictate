@@ -87,7 +87,7 @@ struct MenuBarView: View {
             }
 
             if coordinator.settings.transcriptHistoryLimit.isEnabled {
-                Menu("Transcripts") {
+                Menu("Paste Transcript") {
                     if coordinator.recentTranscripts.isEmpty {
                         Text("No transcripts")
                     } else {
@@ -105,6 +105,10 @@ struct MenuBarView: View {
             }
 
             Divider()
+
+            Button("Vocabulary...") {
+                coordinator.requestOpenSettings(tab: .vocabulary)
+            }
 
             Button("Settings...") {
                 coordinator.requestOpenSettings()
@@ -163,7 +167,7 @@ struct MenuBarView: View {
     private func transcriptMenuItem(for entry: RecentTranscript) -> some View {
         let preview = entry.menuPreview()
         let button = Button(preview) {
-            coordinator.copyTranscript(entry)
+            coordinator.pasteTranscript(entry)
         }
         if let tooltip = entry.menuTooltip(preview: preview) {
             button.help(tooltip)

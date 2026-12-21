@@ -482,7 +482,7 @@ private struct GeneralSettingsTab: View {
                     Text("Transcript history")
                     Text(
                         coordinator.settings.transcriptHistoryLimit.isEnabled
-                            ? "Keeps recent transcripts in memory so you can copy them from the menu bar."
+                            ? "Keeps recent transcripts in memory so you can paste them from the menu bar."
                             : "Off. Transcripts are discarded immediately after pasting."
                     )
                 }

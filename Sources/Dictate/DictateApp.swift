@@ -9,6 +9,7 @@ final class AppRuntime {
     let settingsWindowController: SettingsWindowController
     private var hasBootstrapped = false
     private var isShuttingDown = false
+    private var workspaceActivationObserver: (any NSObjectProtocol)?
 
     init() {
         let layout = ModelStorageLayout()
@@ -38,6 +39,7 @@ final class AppRuntime {
         hasBootstrapped = true
         hudController.startObserving()
         settingsWindowController.startObserving()
+        installWorkspaceActivationObserver()
         Task {
             await coordinator.bootstrap()
         }
@@ -48,9 +50,39 @@ final class AppRuntime {
             return
         }
         isShuttingDown = true
+        if let observer = workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            workspaceActivationObserver = nil
+        }
         hudController.stopObserving()
         settingsWindowController.stopObserving()
         await coordinator.shutdown()
+    }
+
+    private func installWorkspaceActivationObserver() {
+        guard workspaceActivationObserver == nil else {
+            return
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                app.processIdentifier != selfPID
+            else {
+                return
+            }
+            let target = InsertionTargetApp(
+                processIdentifier: app.processIdentifier,
+                localizedName: app.localizedName
+            )
+            Task { @MainActor [weak self] in
+                self?.coordinator.handleTargetAppActivated(target)
+            }
+        }
     }
 }
 

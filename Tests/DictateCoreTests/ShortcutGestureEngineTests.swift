@@ -97,8 +97,8 @@ struct ShortcutGestureEngineTests {
         #expect(up == .none)
     }
 
-    @Test("Single modifier cancels dictation when chorded with another key while key combos do not")
-    func singleModifierCancelsOnOtherKey() {
+    @Test("Single modifier cancels only on an immediate chord while later keypresses never abort dictation")
+    func singleModifierCancelsOnlyOnImmediateChord() {
         var engine = ShortcutGestureEngine()
 
         let down = engine.handle(
@@ -109,9 +109,9 @@ struct ShortcutGestureEngineTests {
         )
         #expect(down == .start)
 
-        // Pressing another key while Right Option is down cancels dictation so accents still work.
+        // Pressing another key within 300 ms while Right Option is down cancels dictation so accents/symbols still work.
         let chord = engine.handle(
-            .otherKeyPressed,
+            .otherKeyPressed(at: .milliseconds(120)),
             mode: .auto,
             isUnderway: true,
             canStart: false
@@ -127,10 +127,36 @@ struct ShortcutGestureEngineTests {
         )
         #expect(up == .none)
 
+        // Once dictation is established (>= 300 ms), pressing other keys never aborts and release still stops cleanly.
+        #expect(
+            engine.handle(
+                .shortcutDown(at: .milliseconds(1_000), isSingleModifier: true),
+                mode: .auto,
+                isUnderway: false,
+                canStart: true
+            ) == .start
+        )
+        #expect(
+            engine.handle(
+                .otherKeyPressed(at: .milliseconds(2_000)),
+                mode: .auto,
+                isUnderway: true,
+                canStart: false
+            ) == .none
+        )
+        #expect(
+            engine.handle(
+                .shortcutUp(at: .milliseconds(4_000)),
+                mode: .auto,
+                isUnderway: true,
+                canStart: false
+            ) == .stop
+        )
+
         // A combo shortcut press does not cancel on `.otherKeyPressed`.
         #expect(
             engine.handle(
-                .shortcutDown(at: .milliseconds(600), isSingleModifier: false),
+                .shortcutDown(at: .milliseconds(5_000), isSingleModifier: false),
                 mode: .hold,
                 isUnderway: false,
                 canStart: true
@@ -138,11 +164,42 @@ struct ShortcutGestureEngineTests {
         )
         #expect(
             engine.handle(
-                .otherKeyPressed,
+                .otherKeyPressed(at: .milliseconds(5_050)),
                 mode: .hold,
                 isUnderway: true,
                 canStart: false
             ) == .none
+        )
+    }
+
+    @Test("Stale modifier release clears pressed state without aborting active dictation")
+    func staleModifierReleaseKeepsDictationAlive() {
+        var engine = ShortcutGestureEngine()
+
+        #expect(
+            engine.handle(
+                .shortcutDown(at: .milliseconds(0), isSingleModifier: true),
+                mode: .auto,
+                isUnderway: false,
+                canStart: true
+            ) == .start
+        )
+        #expect(
+            engine.handle(
+                .modifierReleasedExternally,
+                mode: .auto,
+                isUnderway: true,
+                canStart: false
+            ) == .none
+        )
+        // Next shortcut press stops dictation normally instead of being treated as key repeat.
+        #expect(
+            engine.handle(
+                .shortcutDown(at: .milliseconds(3_000), isSingleModifier: true),
+                mode: .auto,
+                isUnderway: true,
+                canStart: false
+            ) == .stop
         )
     }
 

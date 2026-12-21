@@ -444,4 +444,81 @@ struct ShortcutInputMatcherTests {
         )
         #expect(stale == nil)
     }
+
+    @Test("Single modifier keeps release tracking across keypresses and recovers cleanly if release was missed")
+    func singleModifierKeepsTrackingAndRecoversMissedRelease() {
+        let bindings: [ShortcutBinding] = [
+            ShortcutBinding(scope: .anyKeyboard, shortcut: .singleModifier(.rightOption))
+        ]
+        var matcher = ShortcutInputMatcher(bindings: bindings, keyboardIdentificationEnabled: false)
+
+        // Press Right Option, press another key while Option is still held, then release Right Option.
+        let down = matcher.process(
+            RawKeyboardEvent(
+                kind: .flagsChanged,
+                keyCode: ModifierKeyKind.rightOption.keyCode,
+                rawModifiers: [.option],
+                timestamp: .milliseconds(0)
+            )
+        )
+        #expect(down.emittedEvent == .shortcutDown(at: .milliseconds(0), isSingleModifier: true))
+
+        let whileHeld = matcher.process(
+            RawKeyboardEvent(
+                kind: .keyDown(isAutorepeat: false),
+                keyCode: 0x30,
+                rawModifiers: [.option, .command],
+                timestamp: .milliseconds(1_500)
+            )
+        )
+        #expect(whileHeld.emittedEvent == .otherKeyPressed(at: .milliseconds(1_500)))
+
+        let up = matcher.process(
+            RawKeyboardEvent(
+                kind: .flagsChanged,
+                keyCode: ModifierKeyKind.rightOption.keyCode,
+                rawModifiers: [],
+                timestamp: .milliseconds(3_000)
+            )
+        )
+        #expect(up.emittedEvent == .shortcutUp(at: .milliseconds(3_000)))
+
+        // If Right Option release was missed, a later keyDown without Option emits modifierReleasedExternally, never otherKeyPressed.
+        _ = matcher.process(
+            RawKeyboardEvent(
+                kind: .flagsChanged,
+                keyCode: ModifierKeyKind.rightOption.keyCode,
+                rawModifiers: [.option],
+                timestamp: .milliseconds(4_000)
+            )
+        )
+        let typingAfterMissedRelease = matcher.process(
+            RawKeyboardEvent(
+                kind: .keyDown(isAutorepeat: false),
+                keyCode: 0x04,
+                rawModifiers: [],
+                timestamp: .milliseconds(5_000)
+            )
+        )
+        #expect(typingAfterMissedRelease.emittedEvent == .modifierReleasedExternally)
+
+        // Pressing a different modifier (e.g. Command for Cmd+Tab) after a missed release also emits modifierReleasedExternally, not shortcutUp.
+        _ = matcher.process(
+            RawKeyboardEvent(
+                kind: .flagsChanged,
+                keyCode: ModifierKeyKind.rightOption.keyCode,
+                rawModifiers: [.option],
+                timestamp: .milliseconds(6_000)
+            )
+        )
+        let cmdAfterMissedRelease = matcher.process(
+            RawKeyboardEvent(
+                kind: .flagsChanged,
+                keyCode: ModifierKeyKind.leftCommand.keyCode,
+                rawModifiers: [.command],
+                timestamp: .milliseconds(7_000)
+            )
+        )
+        #expect(cmdAfterMissedRelease.emittedEvent == .modifierReleasedExternally)
+    }
 }
