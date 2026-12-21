@@ -44,6 +44,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         focusReinforcementTask = nil
         closedWindow.delegate = nil
         window = nil
+        coordinator.selectedSettingsTab = .general
     }
 
     private func observePresentationRequests(generation: UInt64) {

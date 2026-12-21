@@ -4,6 +4,12 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Settings starts fresh on General**: Closing and reopening **Settings...** now resets selection back to **General** at the top of the sidebar, while direct shortcuts such as **Vocabulary...** still open their target tab.
+
 ## [0.7.1] - 2026-12-21
 
 ### Added
