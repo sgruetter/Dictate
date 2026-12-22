@@ -175,4 +175,70 @@ struct AudioMeterTests {
         let loudContinuous = Self.sineWave(frequency: 350, amplitude: 0.08, count: 8_000)
         #expect(SpeechAudioGate.containsSpeech(loudContinuous) == true)
     }
+
+    @Test("SpeechAudioGate rejects low-frequency thumps, typing bursts, varying room noise, broadband breaths, and DC")
+    func speechAudioGateRejectsRealWorldNonSpeech() {
+        // Minimal repro: 1.5 s silence with one 60 ms 85 Hz desk/key thump that triggers Whisper "Thank you.".
+        var singleLowThump = Array(repeating: Float(0), count: 24_000)
+        for index in 0..<960 {
+            let t = Float(index) / 16_000.0
+            let env = exp(-Float(index) / (960.0 * 0.3))
+            singleLowThump[6_000 + index] = sin(2.0 * Float.pi * 85.0 * t) * 0.025 * env
+        }
+        #expect(SpeechAudioGate.containsSpeech(singleLowThump) == false)
+
+        // Loud 500 ms low-frequency desk knock (110 Hz).
+        var loudDeskKnock = Array(repeating: Float(0), count: 48_000)
+        for index in 0..<8_000 {
+            let t = Float(index) / 16_000.0
+            let env = exp(-Float(index) / (8_000.0 * 0.3))
+            loudDeskKnock[12_000 + index] = sin(2.0 * Float.pi * 110.0 * t) * 0.20 * env
+        }
+        #expect(SpeechAudioGate.containsSpeech(loudDeskKnock) == false)
+
+        // Deterministic PRNG for noise, clicks, and breath bursts.
+        var rngState: UInt64 = 42
+        func nextUnitFloat() -> Float {
+            rngState = rngState &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            let upper = UInt32(truncatingIfNeeded: rngState >> 32)
+            return (Float(upper) / Float(UInt32.max)) * 2.0 - 1.0
+        }
+
+        // Five mechanical keyboard clicks across 2 s.
+        var typingClicks = Array(repeating: Float(0), count: 32_000)
+        for clickIndex in 0..<5 {
+            let start = 4_000 + clickIndex * 5_000
+            for offset in 0..<900 {
+                let env = exp(-Float(offset) / (900.0 * 0.28))
+                typingClicks[start + offset] = nextUnitFloat() * 0.06 * env
+            }
+        }
+        #expect(SpeechAudioGate.containsSpeech(typingClicks) == false)
+
+        // Loud 400 ms broadband exhale / white-noise burst.
+        var broadbandBurst = Array(repeating: Float(0), count: 48_000)
+        for offset in 0..<6_400 {
+            let phase = Float(offset) / 6_399.0
+            broadbandBurst[16_000 + offset] = nextUnitFloat() * 0.05 * sin(Float.pi * phase)
+        }
+        #expect(SpeechAudioGate.containsSpeech(broadbandBurst) == false)
+
+        // Slowly varying ambient pinkish noise without speech.
+        var b0: Float = 0
+        var b1: Float = 0
+        var b2: Float = 0
+        var varyingNoise = Array(repeating: Float(0), count: 48_000)
+        for index in 0..<varyingNoise.count {
+            let white = nextUnitFloat()
+            b0 = 0.99765 * b0 + white * 0.0990460
+            b1 = 0.96300 * b1 + white * 0.2965164
+            b2 = 0.57000 * b2 + white * 1.0526913
+            let mod: Float = 0.4 + 0.8 * sin(2.0 * Float.pi * Float(index) / 16_000.0 * 0.5)
+            varyingNoise[index] = (b0 + b1 + b2 + white * 0.1848) * 0.15 * 0.015 * mod
+        }
+        #expect(SpeechAudioGate.containsSpeech(varyingNoise) == false)
+
+        // Constant DC offset is not speech.
+        #expect(SpeechAudioGate.containsSpeech(Array(repeating: Float(0.25), count: 16_000)) == false)
+    }
 }

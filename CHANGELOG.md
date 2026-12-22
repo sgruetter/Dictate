@@ -4,6 +4,12 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Stopped "Thank you." and vocabulary hallucinations on quiet pauses and background noise**: Tightened speech detection to require sustained vocal-formant energy—ignoring low-frequency desk/key thumps, typing clicks, ambient noise drift, and breaths—and added per-segment Whisper confidence and timestamp verification so non-speech spans never insert phantom "Thank you." phrases while real spoken "Thank you." remains intact.
+
 ## [0.7.2] - 2026-12-21
 
 ### Changed

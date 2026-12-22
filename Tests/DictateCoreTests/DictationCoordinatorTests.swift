@@ -63,8 +63,14 @@ private final class InMemoryTranscriptStore: RecentTranscriptStoring, Sendable {
     }
 }
 
+private func fakeSpeechSamples(count: Int) -> [Float] {
+    (0..<count).map { index in
+        0.1 * sin(2.0 * Float.pi * 400.0 * Float(index) / 16_000.0)
+    }
+}
+
 private actor FakeAudioCapture: AudioCapturing {
-    var samplesToReturn: [Float] = Array(repeating: 0.25, count: 4_000)
+    var samplesToReturn: [Float] = fakeSpeechSamples(count: 4_000)
     var baseSampleOffset = 0
     var trimOffsets: [Int] = []
     var startCount = 0
@@ -1633,7 +1639,7 @@ struct DictationCoordinatorTests {
     @Test("Long dictation incrementally pastes confirmed sentences, trims audio, and stores one history entry")
     func longDictationStreamsAndStoresSingleHistoryEntry() async {
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
-        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        await fixture.audio.setSamples(fakeSpeechSamples(count: 16_000 * 10))
         let pass1 = TranscriptionOutput(
             text: "First sentence is done. Second sentence starts",
             segments: [
@@ -1704,7 +1710,7 @@ struct DictationCoordinatorTests {
         #expect(await fixture.inserter.insertedTexts.isEmpty)
 
         // Add 3 s of new speech and advance to pass 2 -> confirms and pastes first sentence mid-session.
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 16_000 * 3))
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is done."] })
         #expect(await fixture.audio.trimOffsets == [36_800])
@@ -1734,7 +1740,7 @@ struct DictationCoordinatorTests {
         let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
         await fixture.inserter.setActiveTargetApp(notesApp)
-        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        await fixture.audio.setSamples(fakeSpeechSamples(count: 16_000 * 10))
 
         let pass = TranscriptionOutput(
             text: "First sentence is ready. Second sentence begins",
@@ -1772,7 +1778,7 @@ struct DictationCoordinatorTests {
 
         // User switches to Safari before the second pass commits.
         await fixture.inserter.setActiveTargetApp(browserApp)
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 16_000 * 3))
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.audio.trimOffsets.count == 1 })
         #expect(await fixture.inserter.insertedTexts.isEmpty)
@@ -1799,7 +1805,7 @@ struct DictationCoordinatorTests {
         let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
         await fixture.inserter.setActiveTargetApp(notesApp)
-        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        await fixture.audio.setSamples(fakeSpeechSamples(count: 16_000 * 10))
 
         let pass = TranscriptionOutput(
             text: "First sentence is pasted. Second sentence starts",
@@ -1834,7 +1840,7 @@ struct DictationCoordinatorTests {
 
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 16_000 * 3))
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is pasted."] })
 
@@ -1875,7 +1881,7 @@ struct DictationCoordinatorTests {
         let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
         await fixture.inserter.setActiveTargetApp(notesApp)
-        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        await fixture.audio.setSamples(fakeSpeechSamples(count: 16_000 * 10))
 
         let pass = TranscriptionOutput(
             text: "First sentence is pasted. Second sentence starts",
@@ -1910,7 +1916,7 @@ struct DictationCoordinatorTests {
 
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 16_000 * 3))
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is pasted."] })
 
@@ -1963,7 +1969,7 @@ struct DictationCoordinatorTests {
     @Test("Final tail failure during continuous dictation retains remaining audio and succeeds on retry")
     func finalTailFailureRetriesAndPreservesCombinedHistory() async {
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
-        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        await fixture.audio.setSamples(fakeSpeechSamples(count: 16_000 * 10))
         let pass = TranscriptionOutput(
             text: "First sentence already pasted. Tail starts",
             segments: [
@@ -1996,7 +2002,7 @@ struct DictationCoordinatorTests {
 
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 16_000 * 3))
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence already pasted."] })
 
@@ -2033,7 +2039,7 @@ struct DictationCoordinatorTests {
         let browserApp = InsertionTargetApp(processIdentifier: 200, localizedName: "Safari")
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
         await fixture.inserter.setActiveTargetApp(notesApp)
-        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 10))
+        await fixture.audio.setSamples(fakeSpeechSamples(count: 16_000 * 10))
         let pass = TranscriptionOutput(
             text: "Buffered sentence waits. Next words start",
             segments: [
@@ -2063,7 +2069,7 @@ struct DictationCoordinatorTests {
 
         // Switch away so the commit buffers instead of pasting, then cancel with Escape.
         await fixture.inserter.setActiveTargetApp(browserApp)
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 3))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 16_000 * 3))
         await fixture.advanceClock(by: .seconds(3), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.audio.trimOffsets.count == 1 })
 
@@ -2081,7 +2087,7 @@ struct DictationCoordinatorTests {
     func subsequentSentencesCommitQuicklyAfterActivation() async {
         let fixture = CoordinatorFixture(settings: DictationSettings(modelUnloadDelay: .never))
         // Start with 5.5 s of speech (above the 5.0 s initial activation threshold).
-        await fixture.audio.setSamples(Array(repeating: 0.25, count: 16_000 * 5 + 8_000))
+        await fixture.audio.setSamples(fakeSpeechSamples(count: 16_000 * 5 + 8_000))
 
         let pass1 = TranscriptionOutput(
             text: "First sentence is done. Second sentence finishes here. Third starts",
@@ -2160,12 +2166,12 @@ struct DictationCoordinatorTests {
         await fixture.advanceClock(by: .milliseconds(1200), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.speech.detailedTranscribeCount == 1 })
 
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 16_000 * 2))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 16_000 * 2))
         await fixture.advanceClock(by: .milliseconds(1200), waitingForAtLeast: 2)
         #expect(await fixture.waitUntil { await fixture.inserter.insertedTexts == ["First sentence is done."] })
 
         // Remaining buffer after trim is below 5 s; appending 1.5 s reaches the 3 s ongoing threshold and commits sentence 2 immediately.
-        await fixture.audio.appendSamples(Array(repeating: 0.25, count: 24_000))
+        await fixture.audio.appendSamples(fakeSpeechSamples(count: 24_000))
         await fixture.advanceClock(by: .milliseconds(1200), waitingForAtLeast: 2)
         #expect(
             await fixture.waitUntil {

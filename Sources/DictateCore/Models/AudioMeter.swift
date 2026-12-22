@@ -369,56 +369,120 @@ public struct AudioMeterNormalizer: Sendable {
     }
 }
 
-/// Filters out silent recordings, steady ambient room hum, and brief key-click transients before
-/// transcription so speech models (especially Whisper, where WhisperKit leaves `noSpeechProb` at 0)
-/// do not hallucinate phrases like "Thank you." on empty audio.
+/// Filters out silent recordings, low-frequency desk/key thumps, keyboard clicks, steady hum,
+/// and broadband noise bursts using vocal-formant band continuity before transcription so speech
+/// models do not hallucinate on non-speech audio.
 public enum SpeechAudioGate {
+    public static let sampleRate: Double = 16_000
     // 20 ms frames at 16 kHz mono PCM.
     private static let frameSize = 320
-    private static let minimumActiveFrames = 3
-    private static let minimumAbsoluteRMS: Float = 0.0020
-    private static let loudBypassRMS: Float = 0.025
-    private static let floorMultiplier: Float = 1.7
-    private static let minimumDeltaOverFloor: Float = 0.0015
+    private static let minimumContiguousActiveFrames = 5
+    private static let minimumVoicedFramesInRun = 2
+    private static let minimumAbsoluteBandLevel: Float = 0.11
+    private static let minimumDeltaOverFloor: Float = 0.06
+    private static let loudBypassBandLevel: Float = 0.30
+    private static let minimumVoicedRatio: Float = 1.4
 
-    public static func containsSpeech(_ samples: [Float]) -> Bool {
-        let frameCount = samples.count / frameSize
-        guard frameCount >= minimumActiveFrames else {
-            return false
+    public struct Analysis: Sendable {
+        fileprivate let vocalLevels: [Float]
+        fileprivate let voicedRatios: [Float]
+        fileprivate let activeThreshold: Float
+        fileprivate let sampleRate: Double
+
+        public var containsSpeech: Bool {
+            containsSpeech(frameRange: 0..<vocalLevels.count)
         }
 
-        var frameRMS: [Float] = []
-        frameRMS.reserveCapacity(frameCount)
-        for frameIndex in 0..<frameCount {
-            let start = frameIndex * frameSize
-            let end = start + frameSize
-            var sumSquares: Float = 0
-            for sampleIndex in start..<end {
-                let sample = samples[sampleIndex]
-                if sample.isFinite {
-                    sumSquares += sample * sample
+        public func containsSpeech(
+            startTime: Double,
+            endTime: Double,
+            paddingSeconds: Double = 0.25
+        ) -> Bool {
+            guard !vocalLevels.isEmpty, endTime > startTime else {
+                return false
+            }
+            let frameDuration = Double(SpeechAudioGate.frameSize) / sampleRate
+            let paddedStart = max(0, startTime - paddingSeconds)
+            let paddedEnd = max(paddedStart, endTime + paddingSeconds)
+            let startFrame = max(0, min(vocalLevels.count, Int(floor(paddedStart / frameDuration))))
+            let endFrame = max(startFrame, min(vocalLevels.count, Int(ceil(paddedEnd / frameDuration))))
+            return containsSpeech(frameRange: startFrame..<endFrame)
+        }
+
+        private func containsSpeech(frameRange: Range<Int>) -> Bool {
+            let count = frameRange.count
+            guard count >= SpeechAudioGate.minimumContiguousActiveFrames else {
+                return false
+            }
+            var runLength = 0
+            var voicedInRun = 0
+            for index in frameRange {
+                if vocalLevels[index] >= activeThreshold {
+                    runLength += 1
+                    if voicedRatios[index] >= SpeechAudioGate.minimumVoicedRatio {
+                        voicedInRun += 1
+                    }
+                    if runLength >= SpeechAudioGate.minimumContiguousActiveFrames,
+                        voicedInRun >= SpeechAudioGate.minimumVoicedFramesInRun
+                    {
+                        return true
+                    }
+                } else {
+                    runLength = 0
+                    voicedInRun = 0
                 }
             }
-            frameRMS.append(sqrt(sumSquares / Float(frameSize)))
+            return false
+        }
+    }
+
+    public static func analyze(_ samples: [Float], sampleRate: Double = SpeechAudioGate.sampleRate) -> Analysis {
+        let frameCount = samples.count / frameSize
+        guard frameCount > 0 else {
+            return Analysis(
+                vocalLevels: [],
+                voicedRatios: [],
+                activeThreshold: minimumAbsoluteBandLevel,
+                sampleRate: sampleRate
+            )
         }
 
-        let sorted = frameRMS.sorted()
-        let floorIndex = min(sorted.count - 1, max(0, (sorted.count - 1) / 5))
-        let floorRMS = sorted[floorIndex]
+        var analyzer = VoiceSpectrumAnalyzer()
+        var frameScratch = Array(repeating: Float(0), count: frameSize)
+        var vocalLevels: [Float] = []
+        var voicedRatios: [Float] = []
+        vocalLevels.reserveCapacity(frameCount)
+        voicedRatios.reserveCapacity(frameCount)
 
-        let dynamicThreshold = max(
-            minimumAbsoluteRMS,
-            max(floorRMS * floorMultiplier, floorRMS + minimumDeltaOverFloor)
-        )
-        let activeThreshold = min(loudBypassRMS, dynamicThreshold)
-
-        var activeFrames = 0
-        for rms in frameRMS where rms >= activeThreshold {
-            activeFrames += 1
-            if activeFrames >= minimumActiveFrames {
-                return true
+        for frameIndex in 0..<frameCount {
+            let start = frameIndex * frameSize
+            for offset in 0..<frameSize {
+                let sample = samples[start + offset]
+                frameScratch[offset] = sample.isFinite ? sample : 0
             }
+            let bands = analyzer.analyze(frameScratch).bands
+            // Vocal formant bands b1..b4 (~300 Hz to 2.2 kHz) exclude DC, mains hum, and low thumps.
+            let vocal = max(bands.b1, max(bands.b2, max(bands.b3, bands.b4)))
+            let high = max(bands.b5, bands.b6)
+            vocalLevels.append(vocal)
+            voicedRatios.append(vocal / max(0.001, high))
         }
-        return false
+
+        let sorted = vocalLevels.sorted()
+        let floorIndex = min(sorted.count - 1, max(0, (sorted.count - 1) / 5))
+        let ambientFloor = sorted[floorIndex]
+        let dynamicThreshold = max(minimumAbsoluteBandLevel, ambientFloor + minimumDeltaOverFloor)
+        let activeThreshold = min(loudBypassBandLevel, dynamicThreshold)
+
+        return Analysis(
+            vocalLevels: vocalLevels,
+            voicedRatios: voicedRatios,
+            activeThreshold: activeThreshold,
+            sampleRate: sampleRate
+        )
+    }
+
+    public static func containsSpeech(_ samples: [Float]) -> Bool {
+        analyze(samples).containsSpeech
     }
 }

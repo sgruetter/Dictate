@@ -196,9 +196,10 @@ public actor WhisperKitEngine {
             verbose: false,
             task: .transcribe,
             language: languageCode,
+            temperatureFallbackCount: 2,
             detectLanguage: languageCode == nil,
             skipSpecialTokens: true,
-            withoutTimestamps: !includeTimestamps,
+            withoutTimestamps: false,
             wordTimestamps: false,
             promptTokens: promptTokens,
             suppressBlank: true
@@ -206,26 +207,55 @@ public actor WhisperKitEngine {
 
         do {
             let results = try await pipe.transcribe(audioArray: samples, decodeOptions: options)
-            let combinedText = results.map(\.text).joined(separator: " ")
+            let specialTokenBegin = pipe.tokenizer?.specialTokens.specialTokenBegin ?? Int.max
+            let decodedSegments = results.flatMap(\.segments).map { segment in
+                Self.makeDecodedSegment(segment, specialTokenBegin: specialTokenBegin)
+            }
+            let filteredSegments = WhisperTranscriptFilter.filter(
+                segments: decodedSegments,
+                samples: samples,
+                vocabulary: vocabulary
+            )
+            let combinedText = filteredSegments.map(\.text).joined(separator: " ")
             guard includeTimestamps else {
                 return TranscriptionOutput(text: combinedText)
             }
-            let segments: [TimedTranscriptSegment] = results.flatMap(\.segments).compactMap { segment in
-                let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else {
-                    return nil
-                }
-                let start = max(0, Double(segment.start))
-                let end = max(start, Double(segment.end))
-                return TimedTranscriptSegment(text: trimmed, startTime: start, endTime: end)
-            }
-            return TranscriptionOutput(text: combinedText, segments: segments)
+            return TranscriptionOutput(text: combinedText, segments: filteredSegments)
         } catch {
             if Self.isCancellation(error) {
                 throw CancellationError()
             }
             throw SpeechEngineError.transcriptionFailed(error.localizedDescription)
         }
+    }
+
+    private static func makeDecodedSegment(
+        _ segment: TranscriptionSegment,
+        specialTokenBegin: Int
+    ) -> WhisperDecodedSegment {
+        // Compute word-token log probabilities directly because WhisperKit averages in 0.0 prefill logprobs.
+        var firstWordLogProb: Float?
+        var logProbSum: Float = 0
+        var wordTokenCount = 0
+        for entry in segment.tokenLogProbs {
+            for (tokenID, logProb) in entry where tokenID < specialTokenBegin {
+                if firstWordLogProb == nil {
+                    firstWordLogProb = logProb
+                }
+                logProbSum += logProb
+                wordTokenCount += 1
+            }
+        }
+        let avgWordLogProb = wordTokenCount > 0 ? (logProbSum / Float(wordTokenCount)) : nil
+        return WhisperDecodedSegment(
+            text: segment.text,
+            startTime: Double(segment.start),
+            endTime: Double(segment.end),
+            temperature: segment.temperature,
+            firstWordLogProb: firstWordLogProb,
+            avgWordLogProb: avgWordLogProb,
+            compressionRatio: segment.compressionRatio
+        )
     }
 
     private static func encodePrompt(
