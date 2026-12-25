@@ -1,6 +1,37 @@
+import CoreML
 import DictateCore
 import Foundation
 @preconcurrency import WhisperKit
+
+private struct PromptAwareTimestampRulesFilter: LogitsFiltering, Sendable {
+    let specialTokens: WhisperTimestampSpecialTokens
+
+    func filterLogits(_ logits: MLMultiArray, withTokens tokens: [Int]) -> MLMultiArray {
+        guard logits.strides.last?.intValue == 1 else {
+            return logits
+        }
+        let count = logits.count
+        switch logits.dataType {
+        case .float16:
+            let pointer = logits.dataPointer.assumingMemoryBound(to: Float16.self)
+            WhisperTimestampRules.apply(
+                to: UnsafeMutableBufferPointer(start: pointer, count: count),
+                tokens: tokens,
+                specialTokens: specialTokens
+            )
+        case .float32:
+            let pointer = logits.dataPointer.assumingMemoryBound(to: Float.self)
+            WhisperTimestampRules.apply(
+                to: UnsafeMutableBufferPointer(start: pointer, count: count),
+                tokens: tokens,
+                specialTokens: specialTokens
+            )
+        default:
+            break
+        }
+        return logits
+    }
+}
 
 public actor WhisperKitEngine {
     private static let completionMarkerName = ".dictate-complete"
@@ -117,6 +148,16 @@ public actor WhisperKitEngine {
             if Task.isCancelled || loadGeneration != generation {
                 await pipe.unloadModels()
                 throw CancellationError()
+            }
+            if let specialTokens = pipe.tokenizer?.specialTokens {
+                let mapped = WhisperTimestampSpecialTokens(
+                    endToken: specialTokens.endToken,
+                    noTimestampsToken: specialTokens.noTimestampsToken,
+                    timeTokenBegin: specialTokens.timeTokenBegin,
+                    transcribeToken: specialTokens.transcribeToken,
+                    translateToken: specialTokens.translateToken
+                )
+                pipe.textDecoder.logitsFilters = [PromptAwareTimestampRulesFilter(specialTokens: mapped)]
             }
             whisperKit = pipe
             loadedModelID = model.id

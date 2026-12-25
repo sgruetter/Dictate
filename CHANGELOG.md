@@ -4,6 +4,12 @@ All notable changes to Dictate are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Dictate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Stopped repeated phrase loops during dictation**: Restored Whisper timestamp rules when custom vocabulary or continuous dictation context is active, and filtered corrupted-timestamp and repeated-phrase decoder loops so unfinished sentences no longer repeat at the end of a transcript.
+
 ## [0.7.3] - 2026-12-22
 
 ### Fixed

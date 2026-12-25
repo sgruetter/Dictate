@@ -41,6 +41,15 @@ public enum WhisperTranscriptFilter {
     private static let highFallbackTemperature: Float = 0.4
     private static let highFallbackFirstLogProbFloor: Float = -0.60
     private static let highFallbackAvgLogProbFloor: Float = -0.50
+    private static let maxFallbackCompressionRatio: Float = 2.4
+    private static let minPhraseRepeatWords = 2
+    private static let maxPhraseRepeatWords = 12
+    private static let minConsecutivePhraseRepeats = 3
+
+    private struct WordSpan {
+        let range: Range<String.Index>
+        let normalized: String
+    }
 
     // Normalized Whisper subtitle/outro artifacts frequently hallucinated on silence or noise.
     // Only filtered when accompanied by low decoder confidence, fallback temperature, or phantom timestamps.
@@ -93,6 +102,14 @@ public enum WhisperTranscriptFilter {
                 continue
             }
 
+            // Reject backward or mid-stream zero-length timestamps produced by decoder loops.
+            guard segment.endTime >= segment.startTime else {
+                continue
+            }
+            if segment.startTime > 0, segment.endTime <= segment.startTime {
+                continue
+            }
+
             let rawStart = max(0, segment.startTime)
             let rawEnd = max(rawStart, segment.endTime)
             guard rawStart < audioDuration else {
@@ -120,16 +137,21 @@ public enum WhisperTranscriptFilter {
                 continue
             }
 
+            let cleaned = collapseRepeatedPhrases(in: trimmed)
+            guard containsLetterOrDigit(cleaned) else {
+                continue
+            }
+
             accepted.append(
                 TimedTranscriptSegment(
-                    text: trimmed,
+                    text: cleaned,
                     startTime: clampedStart,
                     endTime: clampedEnd
                 )
             )
         }
 
-        return accepted
+        return collapseCrossSegmentRepetitions(in: accepted)
     }
 
     private static func shouldDropSegment(
@@ -162,6 +184,9 @@ public enum WhisperTranscriptFilter {
         }
 
         if segment.temperature >= highFallbackTemperature {
+            if segment.compressionRatio > maxFallbackCompressionRatio {
+                return true
+            }
             let lowFirst = (segment.firstWordLogProb ?? 0) < highFallbackFirstLogProbFloor
             let lowAvg = (segment.avgWordLogProb ?? 0) < highFallbackAvgLogProbFloor
             if lowFirst || lowAvg {
@@ -170,6 +195,295 @@ public enum WhisperTranscriptFilter {
         }
 
         return false
+    }
+
+    private static func collapseRepeatedPhrases(in text: String) -> String {
+        let spans = extractWordSpans(in: text)
+        guard spans.count >= minPhraseRepeatWords * minConsecutivePhraseRepeats else {
+            return text
+        }
+
+        var output = ""
+        output.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        var wordIndex = 0
+        var didCollapse = false
+
+        while wordIndex < spans.count {
+            let maxPhraseLength = min(
+                maxPhraseRepeatWords,
+                (spans.count - wordIndex) / minConsecutivePhraseRepeats
+            )
+            var matched = false
+
+            if maxPhraseLength >= minPhraseRepeatWords {
+                for phraseLength in minPhraseRepeatWords...maxPhraseLength
+                where hasDistinctWords(in: spans[wordIndex..<(wordIndex + phraseLength)]) {
+
+                    let repeatCount = consecutiveRepeatCount(
+                        in: text,
+                        spans: spans,
+                        startIndex: wordIndex,
+                        phraseLength: phraseLength
+                    )
+                    guard repeatCount >= minConsecutivePhraseRepeats else {
+                        continue
+                    }
+
+                    didCollapse = true
+                    matched = true
+
+                    let firstStart = spans[wordIndex].range.lowerBound
+                    let firstEnd = spans[wordIndex + phraseLength - 1].range.upperBound
+                    output.append(contentsOf: text[cursor..<firstStart])
+                    output.append(contentsOf: text[firstStart..<firstEnd])
+
+                    let fullCopiesEnd = wordIndex + repeatCount * phraseLength
+                    let consumedEnd = extendedTrailingStubEnd(
+                        in: text,
+                        spans: spans,
+                        phraseStart: wordIndex,
+                        phraseLength: phraseLength,
+                        fullCopiesEnd: fullCopiesEnd
+                    )
+                    let lastFullEnd = spans[fullCopiesEnd - 1].range.upperBound
+
+                    if consumedEnd == spans.count {
+                        let trailingEnd =
+                            fullCopiesEnd < spans.count ? spans[fullCopiesEnd].range.lowerBound : text.endIndex
+                        let trailingPunct = text[lastFullEnd..<trailingEnd].trimmingCharacters(in: .whitespaces)
+                        if trailingPunct != "," {
+                            output.append(contentsOf: trailingPunct)
+                        }
+                        cursor = text.endIndex
+                        wordIndex = spans.count
+                    } else {
+                        cursor = lastFullEnd
+                        wordIndex = consumedEnd
+                    }
+                    break
+                }
+            }
+
+            if !matched {
+                wordIndex += 1
+            }
+        }
+
+        guard didCollapse else {
+            return text
+        }
+        if cursor < text.endIndex {
+            output.append(contentsOf: text[cursor..<text.endIndex])
+        }
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func collapseCrossSegmentRepetitions(
+        in segments: [TimedTranscriptSegment]
+    ) -> [TimedTranscriptSegment] {
+        guard segments.count >= 2 else {
+            return segments
+        }
+
+        let segmentWords = segments.map { normalizedWords(in: $0.text) }
+        var result: [TimedTranscriptSegment] = []
+        var resultWords: [[String]] = []
+        result.reserveCapacity(segments.count)
+        resultWords.reserveCapacity(segments.count)
+
+        var index = 0
+        while index < segments.count {
+            let words = segmentWords[index]
+            if words.count >= minPhraseRepeatWords, Set(words).count >= 2 {
+                var runLength = 1
+                while index + runLength < segments.count, segmentWords[index + runLength] == words {
+                    runLength += 1
+                }
+
+                let trailingStubCount: Int
+                let afterRun = index + runLength
+                if afterRun == segments.count - 1 {
+                    let stubWords = segmentWords[afterRun]
+                    let isStub = !stubWords.isEmpty && stubWords.count < words.count && words.starts(with: stubWords)
+                    trailingStubCount = isStub ? 1 : 0
+                } else {
+                    trailingStubCount = 0
+                }
+
+                if let previousWords = resultWords.last,
+                    previousWords.count >= words.count,
+                    previousWords.suffix(words.count).elementsEqual(words),
+                    runLength >= minConsecutivePhraseRepeats - 1
+                {
+                    let nextIndex = index + runLength + trailingStubCount
+                    if nextIndex == segments.count, let lastSegment = result.last {
+                        let stripped = stripTrailingLoopComma(lastSegment.text)
+                        result[result.count - 1] = TimedTranscriptSegment(
+                            text: stripped,
+                            startTime: lastSegment.startTime,
+                            endTime: lastSegment.endTime,
+                            words: lastSegment.words
+                        )
+                    }
+                    index = nextIndex
+                    continue
+                }
+
+                if runLength >= minConsecutivePhraseRepeats {
+                    let nextIndex = index + runLength + trailingStubCount
+                    let kept = segments[index]
+                    let keptText = nextIndex == segments.count ? stripTrailingLoopComma(kept.text) : kept.text
+                    result.append(
+                        TimedTranscriptSegment(
+                            text: keptText,
+                            startTime: kept.startTime,
+                            endTime: kept.endTime,
+                            words: kept.words
+                        )
+                    )
+                    resultWords.append(words)
+                    index = nextIndex
+                    continue
+                }
+            }
+
+            result.append(segments[index])
+            resultWords.append(words)
+            index += 1
+        }
+
+        return result
+    }
+
+    private static func consecutiveRepeatCount(
+        in text: String,
+        spans: [WordSpan],
+        startIndex: Int,
+        phraseLength: Int
+    ) -> Int {
+        var repeatCount = 1
+        while startIndex + (repeatCount + 1) * phraseLength <= spans.count {
+            let previousEnd = spans[startIndex + repeatCount * phraseLength - 1].range.upperBound
+            let nextStart = spans[startIndex + repeatCount * phraseLength].range.lowerBound
+            guard isPhraseLoopSeparator(text[previousEnd..<nextStart]) else {
+                break
+            }
+
+            var copyMatches = true
+            for offset in 0..<phraseLength {
+                let candidateIndex = startIndex + repeatCount * phraseLength + offset
+                guard spans[candidateIndex].normalized == spans[startIndex + offset].normalized else {
+                    copyMatches = false
+                    break
+                }
+                if offset > 0 {
+                    let sep = text[spans[candidateIndex - 1].range.upperBound..<spans[candidateIndex].range.lowerBound]
+                    guard isPhraseLoopSeparator(sep) else {
+                        copyMatches = false
+                        break
+                    }
+                }
+            }
+            guard copyMatches else {
+                break
+            }
+            repeatCount += 1
+        }
+        return repeatCount
+    }
+
+    private static func extendedTrailingStubEnd(
+        in text: String,
+        spans: [WordSpan],
+        phraseStart: Int,
+        phraseLength: Int,
+        fullCopiesEnd: Int
+    ) -> Int {
+        let remaining = spans.count - fullCopiesEnd
+        guard remaining > 0, remaining < phraseLength else {
+            return fullCopiesEnd
+        }
+        guard
+            isPhraseLoopSeparator(
+                text[spans[fullCopiesEnd - 1].range.upperBound..<spans[fullCopiesEnd].range.lowerBound])
+        else {
+            return fullCopiesEnd
+        }
+        for offset in 0..<remaining {
+            let candidateIndex = fullCopiesEnd + offset
+            guard spans[candidateIndex].normalized == spans[phraseStart + offset].normalized else {
+                return fullCopiesEnd
+            }
+            if offset > 0 {
+                let sep = text[spans[candidateIndex - 1].range.upperBound..<spans[candidateIndex].range.lowerBound]
+                guard isPhraseLoopSeparator(sep) else {
+                    return fullCopiesEnd
+                }
+            }
+        }
+        return spans.count
+    }
+
+    private static func extractWordSpans(in text: String) -> [WordSpan] {
+        var spans: [WordSpan] = []
+        var index = text.startIndex
+
+        while index < text.endIndex {
+            let character = text[index]
+            guard character.isLetter || character.isNumber else {
+                index = text.index(after: index)
+                continue
+            }
+
+            let wordStart = index
+            var normalized = ""
+            while index < text.endIndex {
+                let current = text[index]
+                if current.isLetter || current.isNumber {
+                    normalized.append(contentsOf: current.lowercased())
+                    index = text.index(after: index)
+                } else if current == "'" || current == "’" || current == "-" {
+                    let next = text.index(after: index)
+                    guard next < text.endIndex, text[next].isLetter || text[next].isNumber else {
+                        break
+                    }
+                    normalized.append(current == "’" ? "'" : current)
+                    index = next
+                } else {
+                    break
+                }
+            }
+            spans.append(WordSpan(range: wordStart..<index, normalized: normalized))
+        }
+        return spans
+    }
+
+    private static func hasDistinctWords(in slice: ArraySlice<WordSpan>) -> Bool {
+        guard let first = slice.first?.normalized else {
+            return false
+        }
+        return slice.contains { $0.normalized != first }
+    }
+
+    private static func isPhraseLoopSeparator(_ separator: Substring) -> Bool {
+        for character in separator {
+            if character == "\n" || character == "\r" {
+                return false
+            }
+            guard character.isWhitespace || ",.!?;:…-–—".contains(character) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func stripTrailingLoopComma(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasSuffix(",") else {
+            return text
+        }
+        return String(trimmed.dropLast()).trimmingCharacters(in: .whitespaces)
     }
 
     private static func isKnownSilenceHallucination(_ text: String) -> Bool {
